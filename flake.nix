@@ -89,7 +89,7 @@
 
               meta = {
                 description = "AirPods liberated from Apple's ecosystem";
-                homepage = "https://github.com/kavishdevar/librepods";
+                homepage = "https://github.com/rushabhp-droid/librepods";
                 license = pkgs.lib.licenses.agpl3Only;
                 maintainers = [ "kavishdevar" ];
                 platforms = pkgs.lib.platforms.linux;

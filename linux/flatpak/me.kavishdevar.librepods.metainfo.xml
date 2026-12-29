@@ -36,15 +36,15 @@
     <category>Utility</category>
   </categories>
 
-  <url type="homepage">https://github.com/kavishdevar/librepods</url>
-  <url type="bugtracker">https://github.com/kavishdevar/librepods/issues</url>
+  <url type="homepage">https://github.com/rushabhp-droid/librepods</url>
+  <url type="bugtracker">https://github.com/rushabhp-droid/librepods/issues</url>
 
   <content_rating type="oars-1.1" />
 
   <screenshots>
     <screenshot type="default">
       <caption>LibrePods main control window</caption>
-      <image>https://raw.githubusercontent.com/kavishdevar/librepods/refs/heads/main/linux/imgs/main-app.png</image>
+      <image>https://raw.githubusercontent.com/rushabhp-droid/librepods/refs/heads/main/linux/imgs/main-app.png</image>
     </screenshot>
   </screenshots>
 </component>

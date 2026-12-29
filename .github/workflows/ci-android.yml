@@ -224,9 +224,9 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
             if [ -z "$PREVIOUS_TAG" ]; then
-              NOTES=$(git log --pretty=format:"- %s ([%h](https://github.com/kavishdevar/librepods/commit/%H))")
+              NOTES=$(git log --pretty=format:"- %s ([%h](https://github.com/rushabhp-droid/librepods/commit/%H))")
             else
-              NOTES=$(git log "${PREVIOUS_TAG}..HEAD" --pretty=format:"- %s ([%h](https://github.com/kavishdevar/librepods/commit/%H))")
+              NOTES=$(git log "${PREVIOUS_TAG}..HEAD" --pretty=format:"- %s ([%h](https://github.com/rushabhp-droid/librepods/commit/%H))")
             fi
           else
             if [ -z "$PREVIOUS_TAG" ]; then
@@ -238,7 +238,7 @@ jobs:
             NOTES=$(git log "$RANGE" \
               --pretty=format:"%s|%h|%H" |
               awk -F '|' '$1 ~ /^android/ {
-                printf "- %s ([%s](https://github.com/kavishdevar/librepods/commit/%s))\n", $1, $2, $3
+                printf "- %s ([%s](https://github.com/rushabhp-droid/librepods/commit/%s))\n", $1, $2, $3
               }')
           fi
 
@@ -344,8 +344,8 @@ jobs:
             --arg description "$RELEASE_DESCRIPTION" \
             --arg timestamp "$TIMESTAMP" \
             --arg changelog "$CHANGELOG_NOTES" \
-            --arg release_url "https://github.com/kavishdevar/librepods/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-release.apk" \
-            --arg debug_url "https://github.com/kavishdevar/librepods/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-debug.apk" \
+            --arg release_url "https://github.com/rushabhp-droid/librepods/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-release.apk" \
+            --arg debug_url "https://github.com/rushabhp-droid/librepods/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-debug.apk" \
             --arg play_url "${PLAY_URL:-}" \
             '{
               embeds: [

@@ -5,7 +5,7 @@ pkgver=0.1.0.r0.g0000000
 pkgrel=1
 pkgdesc='Unlock Apple AirPods features on Linux (Rust + GTK4/libadwaita)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/kavishdevar/librepods'
+url='https://github.com/rushabhp-droid/librepods'
 license=('AGPL-3.0-only')
 depends=(
   'bluez'
