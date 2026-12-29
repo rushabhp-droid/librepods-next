@@ -7,6 +7,7 @@ Guidance for AI coding agents working in this repository.
 - **Active branch:** `main` (the Rust + GTK4/`libadwaita` port replaced the legacy Qt6/QML `linux/` directory).
 - **Primary target:** `linux/` (Rust + GTK4 + `libadwaita` + Tokio + BlueZ/`bluer` + PulseAudio + `ksni` system tray).
 - **Do not modify** `android/` unless explicitly asked. Treat `android/`, `docs/`, and `AAP Definitions.md` as read-only protocol and feature references.
+- **Do not ever update** the sponsorship links of the original creator (e.g., `FUNDING.yml`, `https://github.com/sponsors/kavishdevar` in `android/app/src/main/java/me/kavishdevar/librepods/billing/FOSSBillingProvider.kt`).
 
 ## Repository Map
 
