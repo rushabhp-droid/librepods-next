@@ -20,15 +20,17 @@ on:
 
 jobs:
   build:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     env:
-      GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx16g -XX:MaxMetaspaceSize=2g -XX:+UseParallelGC" -Dkotlin.daemon.jvm.options="-Xmx6g,-XX:+UseParallelGC" -Dorg.gradle.workers.max=8'
+      GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC" -Dkotlin.daemon.jvm.options="-Xmx3g,-XX:+UseParallelGC"'
+      HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_FILE != '' }}
     outputs:
       short_sha: ${{ steps.vars.outputs.short_sha }}
       app_version: ${{ steps.version.outputs.app_version }}
       version_code: ${{ steps.version.outputs.version_code }}
+      has_keystore: ${{ steps.vars.outputs.has_keystore }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
         with:
           submodules: true
           fetch-depth: 0
@@ -38,26 +40,32 @@ jobs:
           distribution: zulu
           java-version: 21
 
-      - name: Mount Gradle Cache
-        uses: useblacksmith/stickydisk@v1
+      - name: Cache Gradle
+        uses: actions/cache@v4
         with:
-          key: ${{ github.repository }}-android-gradle-cache
-          path: ~/.gradle
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
 
-      - name: Mount Native NDK CXX Cache
-        uses: useblacksmith/stickydisk@v1
+      - name: Cache Native NDK CXX
+        uses: actions/cache@v4
         with:
-          key: ${{ github.repository }}-android-cxx-cache
           path: android/app/.cxx
+          key: ${{ runner.os }}-android-cxx-${{ hashFiles('android/app/src/main/cpp/**') }}
+          restore-keys: |
+            ${{ runner.os }}-android-cxx-
 
-      - name: Mount Android NDK
-        uses: useblacksmith/stickydisk@v1
+      - name: Cache Android NDK
+        uses: actions/cache@v4
         with:
-          key: ${{ github.repository }}-android-ndk
-          path: /usr/local/lib/android/sdk/ndk
+          path: /usr/local/lib/android/sdk/ndk/30.0.14904198
+          key: ${{ runner.os }}-android-ndk-30.0.14904198
 
       - name: Decode keystore
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         run: echo "${{ secrets.RELEASE_KEYSTORE_FILE }}" | base64 --decode > android/release.keystore
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
@@ -74,7 +82,7 @@ jobs:
           fi
 
       - name: Create local.properties
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         run: |
           cat <<EOF > android/local.properties
           RELEASE_STORE_FILE=../release.keystore
@@ -82,12 +90,12 @@ jobs:
           RELEASE_KEY_ALIAS=${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD=${{ secrets.RELEASE_KEY_PASSWORD }}
           EOF
-      - name: Build debug APK for PRs
-        if: github.event_name == 'pull_request'
+      - name: Build debug APK (PR or unsigned fork build)
+        if: github.event_name == 'pull_request' || env.HAS_KEYSTORE != 'true'
         run: ./gradlew assembleFossDebug
         working-directory: android
       - name: Build release artifacts
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         run: ./gradlew collectReleaseArtifacts
         working-directory: android
       - name: Get app version
@@ -101,27 +109,29 @@ jobs:
         run: ./gradlew --stop
         working-directory: android
       - id: vars
-        run: echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "has_keystore=${HAS_KEYSTORE}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         with:
           name: apk-release
           path: release/*release.apk
 
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || env.HAS_KEYSTORE != 'true'
         with:
           name: apk-debug
           path: android/app/build/outputs/apk/foss/debug/app-foss-debug.apk
 
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         with:
           name: apk-debug
           path: release/*debug.apk
 
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         with:
           name: release-bundle
           path: release/*.aab
@@ -129,15 +139,19 @@ jobs:
   release:
     if: >-
       github.event_name == 'push' &&
+      needs.build.outputs.has_keystore == 'true' &&
       (github.ref == 'refs/heads/main' ||
        github.ref == 'refs/heads/android/rewrite')
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     needs: build
     permissions:
       contents: write
+    env:
+      HAS_PLAY_SECRET: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT_JSON != '' }}
+      HAS_DISCORD_WEBHOOK: ${{ secrets.DISCORD_ANDROID_CI_URL != '' }}
 
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -224,9 +238,9 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
             if [ -z "$PREVIOUS_TAG" ]; then
-              NOTES=$(git log --pretty=format:"- %s ([%h](https://github.com/kavishdevar/librepods/commit/%H))")
+              NOTES=$(git log --pretty=format:"- %s ([%h](https://github.com/rushabhp-droid/librepods-next/commit/%H))")
             else
-              NOTES=$(git log "${PREVIOUS_TAG}..HEAD" --pretty=format:"- %s ([%h](https://github.com/kavishdevar/librepods/commit/%H))")
+              NOTES=$(git log "${PREVIOUS_TAG}..HEAD" --pretty=format:"- %s ([%h](https://github.com/rushabhp-droid/librepods-next/commit/%H))")
             fi
           else
             if [ -z "$PREVIOUS_TAG" ]; then
@@ -238,7 +252,7 @@ jobs:
             NOTES=$(git log "$RANGE" \
               --pretty=format:"%s|%h|%H" |
               awk -F '|' '$1 ~ /^android/ {
-                printf "- %s ([%s](https://github.com/kavishdevar/librepods/commit/%s))\n", $1, $2, $3
+                printf "- %s ([%s](https://github.com/rushabhp-droid/librepods-next/commit/%s))\n", $1, $2, $3
               }')
           fi
 
@@ -298,7 +312,7 @@ jobs:
       - name: Upload to Google Play (Main branch only)
         id: upload_main
         continue-on-error: true
-        if: github.ref == 'refs/heads/main' && (steps.prev_code.outputs.previous_code != env.VERSION_CODE)
+        if: github.ref == 'refs/heads/main' && env.HAS_PLAY_SECRET == 'true' && (steps.prev_code.outputs.previous_code != env.VERSION_CODE)
         env:
           APP_VERSION: ${{ needs.build.outputs.app_version }}
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
@@ -313,7 +327,7 @@ jobs:
       - name: Upload to Google Play (Rewrite Internal Track)
         id: upload_rewrite
         continue-on-error: true
-        if: github.ref == 'refs/heads/android/rewrite'
+        if: github.ref == 'refs/heads/android/rewrite' && env.HAS_PLAY_SECRET == 'true'
         env:
           APP_VERSION: ${{ needs.build.outputs.app_version }}
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
@@ -331,7 +345,7 @@ jobs:
         run: echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Post to Discord
-        if: steps.release.outputs.posted == 'true'
+        if: steps.release.outputs.posted == 'true' && env.HAS_DISCORD_WEBHOOK == 'true'
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_ANDROID_CI_URL }}
           RELEASE_TAG: ${{ steps.release_check.outputs.tag }}
@@ -347,8 +361,8 @@ jobs:
             --arg description "$RELEASE_DESCRIPTION" \
             --arg timestamp "$TIMESTAMP" \
             --arg changelog "$CHANGELOG_NOTES" \
-            --arg release_url "https://github.com/kavishdevar/librepods/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-release.apk" \
-            --arg debug_url "https://github.com/kavishdevar/librepods/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-debug.apk" \
+            --arg release_url "https://github.com/rushabhp-droid/librepods-next/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-release.apk" \
+            --arg debug_url "https://github.com/rushabhp-droid/librepods-next/releases/download/${RELEASE_TAG}/LibrePods-FOSS-v${APP_VERSION}-${{ needs.build.outputs.version_code }}-debug.apk" \
             --arg play_url "${PLAY_URL:-}" \
             '{
               embeds: [
