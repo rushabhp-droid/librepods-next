@@ -1,216 +1,205 @@
-# LibrePods on Linux
+# LibrePods for Linux (Rust + GTK4 / libadwaita)
 
-A new rewrite is being worked upon. Please look at the list of features in the root README to see what's supported in the new version. 
+Native Linux desktop application for controlling Apple AirPods (and experimental Nothing earbuds support) over Bluetooth using BlueZ, L2CAP/AACP, PulseAudio/MPRIS, and a system tray indicator.
 
-The rewrite can be found in the `linux/rust` branch [here](https://github.com/kavishdevar/librepods/tree/linux/rust/linux-rust). Follow the development in [PR #241](https://github.com/kavishdevar/librepods/pull/241). 
+## Features
 
+- **Battery Monitoring:** Live left, right, and charging case battery levels in both the main window and the system tray icon (ring gauge or percentage text mode).
+- **Model-Aware Feature Gating:** Displays only the controls supported by the connected AirPods model (for example, AirPods 3 shows stem controls and chime volume without unsupported ANC/Adaptive controls).
+- **Noise Control Modes:** Switch between Off, Transparency, Adaptive, and Noise Cancellation on supported models, plus Adaptive Audio strength and Listening Mode cycle configuration.
+- **Audio & Calls:** Conversational Awareness, Personalized Volume, Volume Swipe, Mic Mode, Call Management, Ear Detection, Automatic Connection, Sleep Detection, In-Case Tone, and Hearing Aid toggles (hardware/model dependent).
+- **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS/PulseAudio.
+- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with Catppuccin Mocha (Dark) and Catppuccin Latte (Light) themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.kavishdevar.librepods.desktop`).
 
-## Installation
+## Workspace Architecture
 
-### GitHub Releases
+`linux/` is structured as a modular Cargo workspace (`edition = "2024"`, `resolver = "3"`):
 
-The app is ready to download as an AppImage or an executable. You can download the latest pre-release from the [GitHub releases](https://github.com/kavishdevar/librepods/releases?q="linux-v0").
+| Crate / Path | Responsibility |
+| --- | --- |
+| `crates/librepods-core` | Pure domain types & persistence (no GTK/BlueZ deps): `models`, `protocol_types`, `settings`, `autostart`, `crypto` |
+| `crates/librepods-bluetooth` | BlueZ L2CAP/AACP (`PSM 0x1001`), ATT, device discovery, BLE proximity monitor |
+| `crates/librepods-media` | MPRIS & PulseAudio media controller (ear detection, A2DP switching, CA ducking, stem track controls) |
+| `crates/librepods-ui` | Native GTK4/`libadwaita` UI, Catppuccin CSS (`style.rs`), reusable widgets, `ksni` tray icon |
+| `.` (`src/`) | Root `librepods` binary wiring CLI flags, BlueZ D-Bus watcher, device lifecycles, tray, and UI |
 
-### Nightly Builds (recommended)
+Dependency flow:
 
-You can also try the latest build of the new version from the [GitHub Actions artifacts](https://github.com/kavishdevar/librepods/actions/workflows/ci-linux-rust.yml). On the latest successful workflow run, download the **librepods-x86_64.AppImage** or **librepods** binary from **Artifacts**.
-
-
-![new version screenshot](https://github.com/user-attachments/assets/86b3c871-89a8-4e49-861a-5119de1e1d28)
-
-<details>
-  <summary>README for the old version</summary>
-
-# LibrePods Linux
-
-![screenshot](imgs/main-app.png)
-
-A native Linux application to control your AirPods, with support for:
-
-- Noise Control modes (Off, Transparency, Adaptive, Noise Cancellation)
-- Conversational Awareness
-- Battery monitoring
-- Auto play/pause on ear detection
-- Hearing Aid features
-   - Supports adjusting hearing aid- amplification, balance, tone, ambient noise reduction, own voice amplification, and conversation boost
-   - Supports setting the values for left and right hearing aids (this is not a hearing test! you need to have an audiogram to set the values)
-- Seamless handoff between Android and Linux
+```
+librepods-core
+  ├── librepods-bluetooth
+  │     └── librepods-media
+  └── librepods-ui (also depends on librepods-bluetooth)
+        └── librepods (binary)
+```
 
 ## Prerequisites
 
-1. Your phone's Bluetooth MAC address (can be found in Settings > About Device)
-2. Qt6 packages
+Runtime & build dependencies:
+- **Rust toolchain:** current stable (`edition = "2024"`)
+- **GTK4** (`>= 4.14`) and **libadwaita** (`>= 1.5`; `>= 1.6` recommended for full `:root` CSS theme variables)
+- **BlueZ** (running `bluetoothd`)
+- **D-Bus** development library (`dbus-1`)
+- **PulseAudio** client library (`libpulse`; works with PipeWire via `pipewire-pulse`)
+- **pkg-config**
 
-   ```bash
-   # For Arch Linux / EndeavourOS
-   sudo pacman -S qt6-base qt6-connectivity qt6-multimedia-ffmpeg qt6-multimedia
-
-   # For Debian
-   sudo apt-get install qt6-base-dev qt6-declarative-dev qt6-connectivity-dev qt6-multimedia-dev \
-        qml6-module-qtquick-controls qml6-module-qtqml-workerscript qml6-module-qtquick-templates \
-        qml6-module-qtquick-window qml6-module-qtquick-layouts
-
-    # For Fedora
-    sudo dnf install qt6-qtbase-devel qt6-qtconnectivity-devel \
-        qt6-qtmultimedia-devel qt6-qtdeclarative-devel
-   ```
-3. OpenSSL development headers
-
-    ```bash
-    # On Arch Linux / EndevaourOS, these are included in the OpenSSL package, so you might already have them installed.
-    sudo pacman -S openssl
-    
-    # For Debian / Ubuntu
-    sudo apt-get install libssl-dev
-    
-    # For Fedora
-    sudo dnf install openssl-devel
-    ```
-4. Libpulse development headers
-
-    ```bash
-    # On Arch Linux / EndevaourOS, these are included in the libpulse package, so you might already have them installed.
-    sudo pacman -S libpulse
-
-    # For Debian / Ubuntu
-    sudo apt-get install libpulse-dev
-
-    # For Fedora
-    sudo dnf install pulseaudio-libs-devel
-    ```
-5. Cmake
-
-    ```bash
-    # For Arch Linux / EndeavourOS
-    sudo pacman -S cmake
-
-    # For Debian / Ubuntu
-    sudo apt-get install cmake
-
-    # For Fedora
-    sudo dnf install cmake
-    ```
-
-## Setup
-
-1. Build the application:
-
-   ```bash
-   mkdir build
-   cd build
-   cmake ..
-   make -j $(nproc)
-   ```
-
-2. Run the application:
-
-   ```bash
-   ./librepods
-   ```
-
-## Troubleshooting
-
-### Media Controls (Play/Pause/Skip) Not Working
-
-If tap gestures on your AirPods aren't working for media control, you need to enable AVRCP support. The solution depends on your audio stack:
-
-#### PipeWire/WirePlumber (Recommended)
-
-Create `~/.config/wireplumber/wireplumber.conf.d/51-bluez-avrcp.conf`:
-
-```conf
-monitor.bluez.properties = {
-  # Enable dummy AVRCP player for proper media control support
-  # This is required for AirPods and other devices to send play/pause/skip commands
-  bluez5.dummy-avrcp-player = true
-}
-```
-
-Then restart WirePlumber:
+### Arch Linux / EndeavourOS / CachyOS
 
 ```bash
-systemctl --user restart wireplumber
+sudo pacman -S rust gtk4 libadwaita dbus libpulse bluez pkgconf
 ```
 
-> [!WARNING]
-> Do NOT run `mpris-proxy` with WirePlumber - it will conflict and break media controls.
-
-#### PulseAudio
-
-If you're using PulseAudio instead of PipeWire, enable and start `mpris-proxy`:
+### Debian / Ubuntu (24.04+)
 
 ```bash
-systemctl --user enable --now mpris-proxy
+sudo apt-get install pkg-config libdbus-1-dev libpulse-dev libgtk-4-dev libadwaita-1-dev bluez
 ```
 
-## Usage
-
-- Left-click the tray icon to view battery status
-- Right-click to access the control menu:
-  - Toggle Conversational Awareness
-  - Switch between noise control modes
-  - View battery levels
-  - Control playback
-
-
-## CLI Control
-
-`librepods-ctl` is a small command-line tool that lets you access LibrePods from the terminal or via scripts, as long as the main application is running.
-
-### Usage
-```bash
-librepods-ctl
-```
-
-### Commands
-
-| Command | Description |
-|---|---|
-| `noise:off` | Disable noise control |
-| `noise:anc` | Enable Active Noise Cancellation |
-| `noise:transparency` | Enable Transparency mode |
-| `noise:adaptive` | Enable Adaptive mode |
-
-### Example
-```bash
-# Enable ANC
-librepods-ctl noise:anc
-
-# Enable Transparency mode
-librepods-ctl noise:transparency
-```
-
-
-## Hearing Aid
-
-To use hearing aid features, you need to have an audiogram. To enable/disable hearing aid, you can use the toggle in the main app. But, to adjust the settings and set the audiogram, you need to use a different script which is located in this folder as `hearing_aid.py`. You can run it with:
+### Fedora
 
 ```bash
-python3 hearing_aid.py
+sudo dnf install pkg-config dbus-devel pulseaudio-libs-devel gtk4-devel libadwaita-devel bluez
 ```
 
-The script will load the current settings from the AirPods and allow you to adjust them. You can set the audiogram by providing the values for 8 frequencies (250Hz, 500Hz, 1kHz, 2kHz, 3kHz, 4kHz, 6kHz, 8kHz) for both left and right ears. There are also options to adjust amplification, balance, tone, ambient noise reduction, own voice amplification, and conversation boost.
+## Building, Running & Testing
 
-AirPods check for the DeviceID characteristic to see if the connected device is an Apple device and only then allow hearing aid features. To set the DeviceID characteristic, you need to add this line to your bluetooth configuration file (usually located at `/etc/bluetooth/main.conf`):
+Run from the repository root:
 
+```bash
+# Build
+cargo build --workspace --manifest-path linux/Cargo.toml
+
+# Run with debug logging
+cargo run --manifest-path linux/Cargo.toml -- --debug
+
+# Verification checks
+cargo fmt --all --manifest-path linux/Cargo.toml -- --check
+cargo clippy --workspace --all-targets --manifest-path linux/Cargo.toml -- -D warnings
+cargo test --workspace --manifest-path linux/Cargo.toml
 ```
+
+### CLI Flags
+
+| Flag | Description |
+| --- | --- |
+| `-d`, `--debug` | Enable debug logging |
+| `--no-tray` | Disable the system tray icon |
+| `--start-minimized` | Start minimized to the tray (used by Launch at Login) |
+| `--le-debug` | Enable verbose Bluetooth LE monitor debug logging |
+| `-v`, `--version` | Print application version and exit |
+
+### Configuration & Data Paths
+
+- Settings: `$XDG_CONFIG_HOME/librepods/app_settings.json` (defaults to `~/.config/librepods/app_settings.json`, automatically migrates legacy `$XDG_DATA_HOME/librepods/app_settings.json`)
+- Cached devices: `$XDG_DATA_HOME/librepods/devices.json`
+- Launch at Login entry: `$XDG_CONFIG_HOME/autostart/me.kavishdevar.librepods.desktop` (uses `$APPIMAGE` when running from an AppImage)
+
+## Packaging
+
+### Arch Linux (`PKGBUILD`)
+
+A ready-to-use `PKGBUILD` is provided at [`arch/PKGBUILD`](arch/PKGBUILD):
+
+```bash
+cd linux/arch
+makepkg -si
+```
+
+> [!NOTE]
+> The `PKGBUILD` tracks the `main` branch on upstream GitHub. Edit `source=` if building from a fork or specific release tag.
+
+### Flatpak
+
+Manifest and AppStream metadata live in [`flatpak/`](flatpak/). It uses `org.gnome.Platform` / `org.gnome.Sdk` `48` with `org.freedesktop.Sdk.Extension.rust-stable`.
+
+To build from a local vendored source tarball:
+
+```bash
+cd linux
+just tarball local
+```
+
+Then uncomment the local `path:` source in `flatpak/me.kavishdevar.librepods.yaml` (commenting out the remote `url:`/`sha256:`) and run:
+
+```bash
+flatpak-builder --user --install --force-clean build-dir flatpak/me.kavishdevar.librepods.yaml
+```
+
+> [!NOTE]
+> Inside a Flatpak sandbox, **Launch at Login** cannot directly write a host `.desktop` path pointing to `/app/bin/librepods`. Configure autostart via your desktop environment or Flatpak portal settings if running as a Flatpak.
+
+### AppImage
+
+Requires `just`, `linuxdeploy`, `appimagetool`, and optionally `linuxdeploy-plugin-gtk.sh` for bundling GTK4/`libadwaita` schemas and modules:
+
+```bash
+cd linux
+just build-appimage
+```
+
+Output is written to `linux/dist/LibrePods-<arch>.AppImage`.
+
+To install directly to a prefix instead of building an AppImage:
+
+```bash
+cd linux
+just install PREFIX=/usr/local DESTDIR=""
+```
+
+### Nix (Flake & Classic)
+
+From the repository root:
+
+```bash
+# Run directly
+nix run
+
+# Build package
+nix build
+
+# Enter dev shell (includes GTK4, libadwaita, BlueZ, PulseAudio, D-Bus, rust-analyzer, just)
+nix develop
+
+# Run checks (build + tests + clippy)
+nix flake check
+```
+
+Classic `nix-build` and `nix-shell` are also supported via `default.nix` and `shell.nix` (`flake-compat`).
+
+## Hardware Setup & Troubleshooting
+
+### Unlocking Apple-Only Features (VendorID Spoofing)
+
+Several AirPods features (Hearing Aid, Transparency Customization, Loud Sound Reduction) only unlock when the host Bluetooth adapter reports Apple's vendor ID. Add this line under `[General]` in `/etc/bluetooth/main.conf`:
+
+```ini
 DeviceID = bluetooth:004C:0000:0000
 ```
 
-Then, restart the bluetooth service:
+Then restart BlueZ and re-pair your AirPods if the info was cached:
 
 ```bash
 sudo systemctl restart bluetooth
 ```
 
-Here, you might need to re-pair your AirPods because they seem to cache this info.
+### Media Controls (Play / Pause / Skip) Not Working
 
-### Troubleshooting
+- **PipeWire / WirePlumber (recommended):** create `~/.config/wireplumber/wireplumber.conf.d/51-bluez-avrcp.conf`:
 
-It is possible that the AirPods disconnect after a short period of time and play the disconnect sound. This is likely due to the AirPods expecting some information from an Apple device. Since I have not implemented everything that an Apple device does, the AirPods may disconnect. You don't need to reconnect them manually; the script will handle reconnection automatically for hearing aid features. So, once you are done setting the hearing aid features, change back the `DeviceID` to whatever it was before.
+  ```conf
+  monitor.bluez.properties = {
+    bluez5.dummy-avrcp-player = true
+  }
+  ```
 
-### Why a separate script?
+  Then run `systemctl --user restart wireplumber`. Do not run `mpris-proxy` alongside WirePlumber.
 
-Because I discovered that QBluetooth doesn't support connecting to a socket with its PSM, only a UUID can be used. I could add a dependency on BlueZ, but then having two bluetooth interfaces seems unnecessary. So, I decided to use a separate script for hearing aid features. In the future, QBluetooth will be replaced with BlueZ native calls, and then everything will be in one application.
+- **PulseAudio:** enable `mpris-proxy`:
 
-</details>
+  ```bash
+  systemctl --user enable --now mpris-proxy
+  ```
+
+### BLE Monitor `UnknownMethod` Error
+
+If logs show `org.freedesktop.DBus.Error.UnknownMethod` on `org.bluez.AdvertisementMonitorManager1.RegisterMonitor`, BlueZ experimental features are disabled. Classic Bluetooth / AACP features (battery, ear detection, noise control, renaming, settings) still work normally.

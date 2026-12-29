@@ -1,0 +1,34 @@
+[workspace]
+members = [
+    ".",
+    "crates/librepods-core",
+    "crates/librepods-bluetooth",
+    "crates/librepods-media",
+    "crates/librepods-ui",
+]
+resolver = "3"
+
+[package]
+name = "librepods"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bluer = { version = "0.17.4", features = ["full"] }
+clap = { version = "4.6.0", features = ["derive"] }
+dbus = "0.9.10"
+env_logger = { version = "0.11.10", features = ["auto-color"] }
+ksni = "0.3.1"
+librepods-bluetooth = { path = "crates/librepods-bluetooth" }
+librepods-core = { path = "crates/librepods-core" }
+librepods-media = { path = "crates/librepods-media" }
+librepods-ui = { path = "crates/librepods-ui" }
+log = "0.4.29"
+tokio = { version = "1.50.0", features = ["full"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 8
+panic = "abort"
+strip = true

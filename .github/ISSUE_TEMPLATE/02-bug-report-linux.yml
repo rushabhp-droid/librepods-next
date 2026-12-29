@@ -11,7 +11,7 @@ body:
     id: app-version
     attributes:
       label: App version
-      placeholder: "linux-v0.1.0, or linux-rust commit abc1234"
+      placeholder: "linux-v0.1.0, or main commit abc1234"
     validations:
       required: true
   - type: dropdown
@@ -19,8 +19,8 @@ body:
     attributes:
       label: Variant
       options:
-        - Rust rewrite (`linux-rust` branch)
-        - QT version (NOT MAINTAINED! issues will be closed)
+        - Rust (GTK4/libadwaita, `linux/` on `main`)
+        - QT version (LEGACY / REMOVED — issues will be closed)
     validations:
       required: true
   - type: input

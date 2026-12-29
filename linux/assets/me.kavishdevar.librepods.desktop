@@ -1,9 +1,10 @@
 [Desktop Entry]
-Version=1.0
 Type=Application
 Name=LibrePods
-Comment=AirPods libreated from Apple's ecosystem
+Comment=Liberate AirPods from Apple's ecosystem on Linux
 Exec=librepods
-Icon=librepods
+Icon=me.kavishdevar.librepods
 Terminal=false
-Categories=Audio;AudioVideo;Utility;Qt;
+Categories=Utility;
+Keywords=AirPods;Bluetooth;Headphones;Noise Cancellation;Audio;
+StartupWMClass=me.kavishdevar.librepods

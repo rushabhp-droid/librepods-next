@@ -16,8 +16,8 @@
 <a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-android.yml">
   <img src="https://github.com/kavishdevar/librepods/actions/workflows/ci-android.yml/badge.svg" />
 </a>
-<a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-linux-rust.yml">
-  <img src="https://github.com/kavishdevar/librepods/actions/workflows/ci-linux-rust.yml/badge.svg" />
+<a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-linux.yml">
+  <img src="https://img.shields.io/github/actions/workflow/status/kavishdevar/librepods/ci-linux.yml?label=Linux%20CI" />
 </a>
 <a href="https://github.com/kavishdevar/librepods/issues">
   <img src="https://img.shields.io/github/issues/kavishdevar/librepods" />  
@@ -102,7 +102,7 @@ Check out [PR #655](https://github.com/librepods-org/librepods/pull/655).
 # Installation
 
 - [**Android**](/android/README.md)
-- [**Linux**](/linux/README.md)
+- [**Linux**](/linux/README.md) — native Rust + GTK4/`libadwaita` app (Arch, Flatpak, AppImage, Nix)
 
 # VendorID Spoofing
 

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>me.kavishdevar.librepods</id>
+
+  <name>LibrePods</name>
+  <summary>Liberate AirPods from Apple&apos;s ecosystem</summary>
+
+  <metadata_license>CC-BY-SA-4.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+
+  <developer id="me.kavishdevar">
+    <name>LibrePods contributors</name>
+  </developer>
+
+  <description>
+    <p>
+      LibrePods brings native AirPods controls and telemetry to the Linux desktop
+      with a GTK4 and libadwaita interface plus a system tray indicator.
+    </p>
+    <ul>
+      <li>Battery levels for left earbud, right earbud, and charging case</li>
+      <li>Noise control modes (Off, Transparency, Adaptive, and Noise Cancellation) on supported models</li>
+      <li>Automatic ear detection with media pause/resume and A2DP profile switching</li>
+      <li>Conversational Awareness, Personalized Volume, stem controls, and chime volume where supported</li>
+      <li>Device renaming, model-aware feature gating, Catppuccin dark/light themes, and launch at login</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">me.kavishdevar.librepods.desktop</launchable>
+
+  <provides>
+    <binary>librepods</binary>
+  </provides>
+
+  <categories>
+    <category>Utility</category>
+  </categories>
+
+  <url type="homepage">https://github.com/kavishdevar/librepods</url>
+  <url type="bugtracker">https://github.com/kavishdevar/librepods/issues</url>
+
+  <content_rating type="oars-1.1" />
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>LibrePods main control window</caption>
+      <image>https://raw.githubusercontent.com/kavishdevar/librepods/refs/heads/main/linux/imgs/main-app.png</image>
+    </screenshot>
+  </screenshots>
+</component>
