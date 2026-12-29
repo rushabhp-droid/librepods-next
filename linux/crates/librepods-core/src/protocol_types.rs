@@ -265,6 +265,46 @@ pub struct ConnectedDevice {
     pub r#type: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneFrame {
+    pub timestamp: u32,
+    pub access_unit: Vec<u8>,
+}
+
+/// Parses incoming AACP `MICROPHONE_STREAM` (`0x58`) packets into ordered AAC-ELD access units.
+/// Only packets with `packet[6] == 0x01 && packet[7] == 0x00` carry audio frames.
+pub fn parse_microphone_stream_packet(packet: &[u8]) -> Vec<MicrophoneFrame> {
+    if packet.len() < 22 || packet[4] != 0x58 {
+        return Vec::new();
+    }
+    if packet[6] != 0x01 || packet[7] != 0x00 {
+        return Vec::new();
+    }
+
+    let mut frames = Vec::new();
+    let mut offset = 22;
+    while offset + 5 <= packet.len() {
+        let timestamp = u32::from_le_bytes([
+            packet[offset],
+            packet[offset + 1],
+            packet[offset + 2],
+            packet[offset + 3],
+        ]);
+        let length = packet[offset + 4] as usize;
+        let start = offset + 5;
+        let end = start + length;
+        if end > packet.len() {
+            break;
+        }
+        frames.push(MicrophoneFrame {
+            timestamp,
+            access_unit: packet[start..end].to_vec(),
+        });
+        offset = end;
+    }
+    frames
+}
+
 #[derive(Debug, Clone)]
 pub enum AACPEvent {
     BatteryInfo(Vec<BatteryInfo>),
@@ -285,4 +325,55 @@ pub enum AACPEvent {
 pub struct AirPodsLEKeys {
     pub irk: String,
     pub enc_key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_microphone_stream_packet_frames() {
+        let mut packet = vec![0u8; 22];
+        packet[0..4].copy_from_slice(&[0x04, 0x00, 0x04, 0x00]);
+        packet[4] = 0x58;
+        packet[6] = 0x01;
+        packet[7] = 0x00;
+
+        // Frame 1: timestamp=100, payload=[0xAA, 0xBB, 0xCC]
+        packet.extend_from_slice(&100u32.to_le_bytes());
+        packet.push(3);
+        packet.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+        // Frame 2: timestamp=200, payload=[0x11, 0x22]
+        packet.extend_from_slice(&200u32.to_le_bytes());
+        packet.push(2);
+        packet.extend_from_slice(&[0x11, 0x22]);
+
+        let frames = parse_microphone_stream_packet(&packet);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].timestamp, 100);
+        assert_eq!(frames[0].access_unit, vec![0xAA, 0xBB, 0xCC]);
+        assert_eq!(frames[1].timestamp, 200);
+        assert_eq!(frames[1].access_unit, vec![0x11, 0x22]);
+    }
+
+    #[test]
+    fn ignores_invalid_or_truncated_microphone_stream_packets() {
+        assert!(parse_microphone_stream_packet(&[0x04, 0x00, 0x04, 0x00, 0x58]).is_empty());
+
+        let mut wrong_flags = vec![0u8; 27];
+        wrong_flags[4] = 0x58;
+        wrong_flags[6] = 0x02;
+        assert!(parse_microphone_stream_packet(&wrong_flags).is_empty());
+
+        // Length extends past packet end
+        let mut truncated = vec![0u8; 22];
+        truncated[4] = 0x58;
+        truncated[6] = 0x01;
+        truncated[7] = 0x00;
+        truncated.extend_from_slice(&1u32.to_le_bytes());
+        truncated.push(10);
+        truncated.extend_from_slice(&[0x01, 0x02]);
+        assert!(parse_microphone_stream_packet(&truncated).is_empty());
+    }
 }

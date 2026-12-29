@@ -5,7 +5,7 @@ use librepods_core::models::{AirPodsCapabilities, DeviceInformation};
 use librepods_core::protocol_types::{
     AACPEvent, ControlCommandIdentifiers, ProximityKeyType, StemPressType,
 };
-use librepods_media::MediaController;
+use librepods_media::{MediaController, MicStreamController};
 use librepods_ui::messages::BluetoothUIMessage;
 use librepods_ui::tray::MyTray;
 use log::{debug, error, info};
@@ -49,6 +49,7 @@ impl AirPodsDevice {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mic_toggle_tx, mut mic_toggle_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
 
         // Register event channel BEFORE handshake so early battery/info/command
         // responses are never dropped.
@@ -150,10 +151,58 @@ impl AirPodsDevice {
         )));
         let mc_clone = media_controller.clone();
         if let Some(handle) = &tray_handle {
+            let cmd_tx = command_tx.clone();
+            let mic_tx = mic_toggle_tx.clone();
             handle
-                .update(|tray: &mut MyTray| tray.command_tx = Some(command_tx.clone()))
+                .update(|tray: &mut MyTray| {
+                    tray.command_tx = Some(cmd_tx);
+                    tray.mic_toggle_tx = Some(mic_tx);
+                })
                 .await;
         }
+
+        let aacp_for_mic = aacp_manager.clone();
+        let tray_for_mic = tray_handle.clone();
+        tokio::spawn(async move {
+            let mut mic_controller = MicStreamController::new();
+            while let Some(enable) = mic_toggle_rx.recv().await {
+                if enable {
+                    match mic_controller.start() {
+                        Ok(frame_tx) => {
+                            aacp_for_mic.set_mic_channel(Some(frame_tx)).await;
+                            if let Err(e) = aacp_for_mic.send_request_microphone_stream().await {
+                                error!("Failed to request AirPods microphone stream: {}", e);
+                                aacp_for_mic.set_mic_channel(None).await;
+                                mic_controller.stop();
+                                if let Some(handle) = &tray_for_mic {
+                                    handle
+                                        .update(|tray: &mut MyTray| tray.mic_stream_enabled = false)
+                                        .await;
+                                }
+                            } else {
+                                info!("Enabled AirPods AAC-ELD high-quality microphone stream");
+                            }
+                        }
+                        Err(e) => {
+                            error!("Failed to start AirPods virtual mic: {}", e);
+                            if let Some(handle) = &tray_for_mic {
+                                handle
+                                    .update(|tray: &mut MyTray| tray.mic_stream_enabled = false)
+                                    .await;
+                            }
+                        }
+                    }
+                } else {
+                    aacp_for_mic.set_mic_channel(None).await;
+                    if let Err(e) = aacp_for_mic.send_end_microphone_stream().await {
+                        error!("Failed to end AirPods microphone stream: {}", e);
+                    }
+                    mic_controller.stop();
+                }
+            }
+            aacp_for_mic.set_mic_channel(None).await;
+            mic_controller.stop();
+        });
 
         let aacp_manager_clone = aacp_manager.clone();
         tokio::spawn(async move {
@@ -399,18 +448,30 @@ impl AirPodsDevice {
                             let caps = {
                                 let st = aacp_manager_clone_events.state.lock().await;
                                 st.devices.get(&mac_str).and_then(|d| match &d.information {
-                                    Some(DeviceInformation::AirPods(info)) => Some(
-                                        AirPodsCapabilities::for_model_number(&info.model_number),
-                                    ),
+                                    Some(DeviceInformation::AirPods(info)) => {
+                                        let supports_mic = info
+                                            .version3
+                                            .chars()
+                                            .next()
+                                            .and_then(|c| c.to_digit(10))
+                                            .is_some_and(|d| d >= 8);
+                                        Some((
+                                            AirPodsCapabilities::for_model_number(
+                                                &info.model_number,
+                                            ),
+                                            supports_mic,
+                                        ))
+                                    }
                                     _ => None,
                                 })
                             };
-                            if let Some(c) = caps {
+                            if let Some((c, supports_mic)) = caps {
                                 handle
                                     .update(|tray: &mut MyTray| {
                                         tray.supports_listening_mode = c.listening_mode;
                                         tray.supports_conversation_awareness =
                                             c.conversation_awareness;
+                                        tray.supports_microphone_stream = supports_mic;
                                     })
                                     .await;
                             }

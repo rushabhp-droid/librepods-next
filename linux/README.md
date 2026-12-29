@@ -9,6 +9,7 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 - **Noise Control Modes:** Switch between Off, Transparency, Adaptive, and Noise Cancellation on supported models, plus Adaptive Audio strength and Listening Mode cycle configuration.
 - **Audio & Calls:** Conversational Awareness, Personalized Volume, Volume Swipe, Mic Mode, Call Management, Ear Detection, Automatic Connection, Sleep Detection, In-Case Tone, and Hearing Aid toggles (hardware/model dependent).
 - **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS/PulseAudio.
+- **High-Quality Mic (AAC-ELD, experimental):** Tray toggle for AirPods `0x58` microphone streaming decoded via `libfdk-aac` (48 kHz mono) into a virtual PulseAudio/PipeWire-Pulse source (`LibrePods_AirPods_Mic`). Gated on firmware major version `>= 8` (AirPods 3 on `6.x` does not support `0x58`).
 - **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with Catppuccin Mocha (Dark) and Catppuccin Latte (Light) themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
 
 ## Workspace Architecture
@@ -41,24 +42,25 @@ Runtime & build dependencies:
 - **BlueZ** (running `bluetoothd`)
 - **D-Bus** development library (`dbus-1`)
 - **PulseAudio** client library (`libpulse`; works with PipeWire via `pipewire-pulse`)
+- **Fraunhofer FDK AAC** (`libfdk-aac`, for AirPods `0x58` AAC-ELD high-quality mic decoding on firmware `8+`)
 - **pkg-config**
 
 ### Arch Linux / EndeavourOS / CachyOS
 
 ```bash
-sudo pacman -S rust gtk4 libadwaita dbus libpulse bluez pkgconf
+sudo pacman -S rust gtk4 libadwaita dbus libpulse libfdk-aac bluez pkgconf
 ```
 
 ### Debian / Ubuntu (24.04+)
 
 ```bash
-sudo apt-get install pkg-config libdbus-1-dev libpulse-dev libgtk-4-dev libadwaita-1-dev bluez
+sudo apt-get install pkg-config libdbus-1-dev libpulse-dev libfdk-aac-dev libgtk-4-dev libadwaita-1-dev bluez
 ```
 
 ### Fedora
 
 ```bash
-sudo dnf install pkg-config dbus-devel pulseaudio-libs-devel gtk4-devel libadwaita-devel bluez
+sudo dnf install pkg-config dbus-devel pulseaudio-libs-devel fdk-aac-devel gtk4-devel libadwaita-devel bluez
 ```
 
 ## Building, Running & Testing

@@ -169,9 +169,12 @@ async fn async_main(
             connected: false,
             supports_listening_mode: false,
             supports_conversation_awareness: false,
+            supports_microphone_stream: false,
             listening_mode: None,
             allow_off_option: None,
             text_mode: app_settings.tray_text_mode,
+            mic_stream_enabled: false,
+            mic_toggle_tx: None,
             command_tx: None,
             ui_tx: Some(ui_tx.clone()),
         };

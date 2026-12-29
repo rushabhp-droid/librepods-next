@@ -100,7 +100,7 @@ Recorder is work in progress; available in the `android/rewrite` branch. [builds
 
 ### Linux
 
-Check out [PR #655](https://github.com/librepods-org/librepods/pull/655).
+Implemented on `main` as an experimental tray toggle (**High-Quality Mic (AAC-ELD)**): receives AACP `0x58` frames, decodes ER AAC-ELD (48 kHz mono via `libfdk-aac`), and exposes a virtual PulseAudio/PipeWire-Pulse source (`LibrePods_AirPods_Mic`). Gated on AirPods firmware major version `>= 8` (requires live testing on firmware `8+` hardware; AirPods 3 on `6.x` silently ignores `0x58`). Also see upstream [PR #655](https://github.com/librepods-org/librepods/pull/655).
 
 # Installation
 

@@ -19,7 +19,7 @@ Guidance for AI coding agents working in this repository.
 | `linux/src/devices/nothing.rs` | `NothingDevice` lifecycle |
 | `linux/crates/librepods-core/` | Pure domain types & persistence: `autostart.rs` (XDG `.desktop` autostart), `crypto.rs` (BLE `ah()` helper), `models.rs` (device metadata, typed enums, capabilities, state), `protocol_types.rs` (AACP opcodes, battery, control types, `LeBatteryUpdate`), `settings.rs` (XDG paths, `AppSettings`, `MyTheme`) |
 | `linux/crates/librepods-bluetooth/` | BlueZ/L2CAP/ATT/LE backend: `aacp.rs` (L2CAP PSM `0x1001`, `AACPManager`), `att.rs` (`ATTManager`), `discovery.rs`, `le.rs` (BLE proximity monitor), `managers.rs` (`DeviceManagers`) |
-| `linux/crates/librepods-media/` | MPRIS / PulseAudio integration: `controller.rs` (`MediaController`: ear detection pause/resume, CA ducking, stem track controls) |
+| `linux/crates/librepods-media/` | MPRIS / PulseAudio integration: `controller.rs` (`MediaController`: ear detection pause/resume, CA ducking, stem track controls), `mic.rs` (`EldDecoder` via `libfdk-aac`, `VirtualMic`, `MicStreamController` for `0x58` AAC-ELD mic stream) |
 | `linux/crates/librepods-ui/` | Native GTK4 + `libadwaita` UI & tray: `window.rs` (`adw::Application`, rail, Settings w/ Launch at Login, Add Device), `style.rs` (Catppuccin Mocha Dark & Latte Light CSS), `components.rs`, `airpods.rs`, `nothing.rs`, `tray.rs` (`ksni`), `messages.rs` (`BluetoothUIMessage`) |
 | `linux/Justfile` | AppImage packaging and vendored source tarball creation |
 | `linux/flatpak/` | Flatpak manifest and metainfo |
@@ -43,7 +43,7 @@ cargo fmt --all --manifest-path linux/Cargo.toml -- --check
 
 If working offline (e.g. sandboxed environment), add `--offline` after dependencies are fetched.
 
-System development libraries required: `gtk4`, `libadwaita-1`, `dbus-1` (`libdbus-1-dev`), `libpulse` (`libpulse-dev`). For AppImage packaging, `just`, `linuxdeploy`, and `appimagetool` are used (see `linux/Justfile`).
+System development libraries required: `gtk4`, `libadwaita-1`, `dbus-1` (`libdbus-1-dev`), `libpulse` (`libpulse-dev`), `fdk-aac` (`libfdk-aac-dev`). For AppImage packaging, `just`, `linuxdeploy`, and `appimagetool` are used (see `linux/Justfile`).
 
 ## Architecture & Coding Conventions
 
@@ -82,6 +82,7 @@ Reference `android/app/src/main/java/me/kavishdevar/librepods/` alongside `docs/
 - `InCaseToneConfig` (`0x31`): `0x01` enabled, `0x02` disabled.
 - `HearingAid` (`0x2C`): `[enrolled, enabled]` (`0x01` yes/enabled, `0x02` no/disabled). Preserve the `enrolled` byte when toggling `enabled`.
 - `HearingAssistConfig` (`0x33`): `0x01` enabled, `0x02` disabled.
+- `MICROPHONE_STREAM` (`0x58`, AACP opcode): gated on `version3` major `>= 8` (H2/iOS 26 firmware; AirPods 3 on `6.x` silently ignore it). Audio frames carry `packet[6] == 0x01 && packet[7] == 0x00` with repeating `[timestamp: u32 LE][len: u8][access_unit]` TLVs from offset `22`; `ASC = [0xF8, 0xE6, 0x30, 0x00]` decodes to ER AAC-ELD, `48,000 Hz` mono, `480` samples (`10 ms`).
 
 Note: Several features (Hearing Aid, Transparency Customization, Loud Sound Reduction) require BlueZ `DeviceID = bluetooth:004C:0000:0000` in `/etc/bluetooth/main.conf` to unlock on hardware.
 

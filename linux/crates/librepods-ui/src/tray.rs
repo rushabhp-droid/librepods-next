@@ -19,9 +19,12 @@ pub struct MyTray {
     pub connected: bool,
     pub supports_listening_mode: bool,
     pub supports_conversation_awareness: bool,
+    pub supports_microphone_stream: bool,
     pub listening_mode: Option<u8>,
     pub allow_off_option: Option<u8>,
     pub text_mode: bool,
+    pub mic_stream_enabled: bool,
+    pub mic_toggle_tx: Option<UnboundedSender<bool>>,
     pub command_tx: Option<UnboundedSender<(ControlCommandIdentifiers, Vec<u8>)>>,
     pub ui_tx: Option<UnboundedSender<BluetoothUIMessage>>,
 }
@@ -31,6 +34,7 @@ impl MyTray {
         self.connected = false;
         self.supports_listening_mode = false;
         self.supports_conversation_awareness = false;
+        self.supports_microphone_stream = false;
         self.conversation_detect_enabled = None;
         self.battery_headphone = None;
         self.battery_headphone_status = None;
@@ -42,6 +46,8 @@ impl MyTray {
         self.battery_c_status = None;
         self.listening_mode = None;
         self.allow_off_option = None;
+        self.mic_stream_enabled = false;
+        self.mic_toggle_tx = None;
         self.command_tx = None;
     }
 }
@@ -210,6 +216,27 @@ impl ksni::Tray for MyTray {
                                 .is_ok()
                             {
                                 this.conversation_detect_enabled = Some(new_state);
+                            }
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if self.connected && self.supports_microphone_stream && self.mic_toggle_tx.is_some() {
+            items.push(MenuItem::Separator);
+            items.push(
+                CheckmarkItem {
+                    label: "High-Quality Mic (AAC-ELD)".into(),
+                    checked: self.mic_stream_enabled,
+                    enabled: true,
+                    activate: Box::new(|this: &mut Self| {
+                        if let Some(tx) = &this.mic_toggle_tx {
+                            let new_state = !this.mic_stream_enabled;
+                            if tx.send(new_state).is_ok() {
+                                this.mic_stream_enabled = new_state;
                             }
                         }
                     }),

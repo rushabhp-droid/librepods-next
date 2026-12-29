@@ -36,6 +36,7 @@
             bluez
             cairo
             dbus
+            fdk_aac
             gdk-pixbuf
             glib
             graphene

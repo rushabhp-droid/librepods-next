@@ -42,6 +42,7 @@ pub mod opcodes {
     pub const HEADTRACKING: u8 = 0x17;
     #[allow(dead_code)]
     pub const TIPI_3: u8 = 0x0C;
+    pub const MICROPHONE_STREAM: u8 = 0x58;
 }
 
 pub struct AACPManagerState {
@@ -58,6 +59,7 @@ pub struct AACPManagerState {
     pub old_ear_detection_status: Vec<EarDetectionStatus>,
     pub ear_detection_status: Vec<EarDetectionStatus>,
     event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
+    mic_tx: Option<mpsc::UnboundedSender<MicrophoneFrame>>,
     pub devices: HashMap<String, DeviceData>,
     pub airpods_mac: Option<Address>,
 }
@@ -81,6 +83,7 @@ impl AACPManagerState {
             old_ear_detection_status: Vec::new(),
             ear_detection_status: Vec::new(),
             event_tx: None,
+            mic_tx: None,
             devices,
             airpods_mac: None,
         }
@@ -195,6 +198,11 @@ impl AACPManager {
     pub async fn set_event_channel(&self, tx: mpsc::UnboundedSender<AACPEvent>) {
         let mut state = self.state.lock().await;
         state.event_tx = Some(tx);
+    }
+
+    pub async fn set_mic_channel(&self, tx: Option<mpsc::UnboundedSender<MicrophoneFrame>>) {
+        let mut state = self.state.lock().await;
+        state.mic_tx = tx;
     }
 
     pub async fn subscribe_to_control_command(
@@ -600,6 +608,20 @@ impl AACPManager {
                     );
                 }
             }
+            opcodes::MICROPHONE_STREAM => {
+                let frames = parse_microphone_stream_packet(packet);
+                if frames.is_empty() {
+                    debug!("Received non-audio 0x58 packet: {}", hex::encode(packet));
+                    return;
+                }
+                // Deliver synchronously on the reader task so AAC-ELD frames stay in arrival order.
+                let state = self.state.lock().await;
+                if let Some(ref tx) = state.mic_tx {
+                    for frame in frames {
+                        let _ = tx.send(frame);
+                    }
+                }
+            }
             opcodes::AUDIO_SOURCE => {
                 if payload.len() < 9 {
                     error!("Audio Source packet too short: {}", hex::encode(payload));
@@ -688,6 +710,41 @@ impl AACPManager {
         let data = [0xFF, 0xFF, 0xFF, 0xFF];
         let packet = [opcode.as_slice(), data.as_slice()].concat();
         self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_request_microphone_stream(&self) -> Result<()> {
+        let data = [
+            opcodes::MICROPHONE_STREAM,
+            0x00,
+            0x00,
+            0x00,
+            0x09,
+            0x00,
+            0x00,
+            0x01,
+            0x82,
+            0x00,
+            0x00,
+            0x00,
+            0x04,
+            0x96,
+            0x00,
+        ];
+        self.send_data_packet(&data).await
+    }
+
+    pub async fn send_end_microphone_stream(&self) -> Result<()> {
+        let data = [
+            opcodes::MICROPHONE_STREAM,
+            0x00,
+            0x00,
+            0x00,
+            0x02,
+            0x00,
+            0x03,
+            0x01,
+        ];
+        self.send_data_packet(&data).await
     }
 
     pub async fn send_set_feature_flags_packet(&self) -> Result<()> {

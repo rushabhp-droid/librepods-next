@@ -32,6 +32,7 @@ jobs:
           sudo apt-get install -y \
             pkg-config \
             libdbus-1-dev \
+            libfdk-aac-dev \
             libpulse-dev \
             libgtk-4-dev \
             libadwaita-1-dev \
