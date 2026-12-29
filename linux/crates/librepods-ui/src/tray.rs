@@ -243,41 +243,60 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
     use ab_glyph::{FontRef, PxScale};
     use image::{ImageBuffer, Rgba};
     use imageproc::drawing::draw_text_mut;
+    use std::sync::{Mutex, OnceLock};
+
+    static FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+    type CachedIcon = (String, bool, bool, Icon);
+    static ICON_CACHE: OnceLock<Mutex<Option<CachedIcon>>> = OnceLock::new();
+
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_text, cached_mode, cached_charging, cached_icon)) = guard.as_ref()
+        && cached_text == text
+        && *cached_mode == text_mode
+        && *cached_charging == charging
+    {
+        return cached_icon.clone();
+    }
 
     let width = 64;
     let height = 64;
 
     let mut img = ImageBuffer::from_fn(width, height, |_, _| Rgba([0u8, 0u8, 0u8, 0u8]));
 
-    let font_data = include_bytes!("../../../assets/font/DejaVuSans.ttf");
-    let font = match FontRef::try_from_slice(font_data) {
-        Ok(f) => f,
-        Err(_) => {
-            return Icon {
-                width: width as i32,
-                height: height as i32,
-                data: vec![0u8; (width * height * 4) as usize],
-            };
-        }
+    let font_opt = FONT.get_or_init(|| {
+        let font_data = include_bytes!("../../../assets/font/DejaVuSans.ttf");
+        FontRef::try_from_slice(font_data).ok()
+    });
+    let Some(font) = font_opt.as_ref() else {
+        return Icon {
+            width: width as i32,
+            height: height as i32,
+            data: vec![0u8; (width * height * 4) as usize],
+        };
     };
     if !text_mode {
         let percentage = text.parse::<f32>().unwrap_or(0.0) / 100.0;
 
         let center_x = width as f32 / 2.0;
         let center_y = height as f32 / 2.0;
-        let inner_radius = 22.0;
-        let outer_radius = 28.0;
+        let inner_radius = 22.0_f32;
+        let outer_radius = 28.0_f32;
+        let inner_sq = inner_radius * inner_radius;
+        let outer_sq = outer_radius * outer_radius;
+        let two_pi = 2.0 * std::f32::consts::PI;
+        let half_pi = std::f32::consts::PI / 2.0;
+        let cutoff = percentage * two_pi;
 
         for y in 0..height {
+            let dy = y as f32 - center_y;
+            let dy_sq = dy * dy;
             for x in 0..width {
                 let dx = x as f32 - center_x;
-                let dy = y as f32 - center_y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > inner_radius && dist <= outer_radius {
-                    let angle = dy.atan2(dx);
-                    let angle_from_top =
-                        (angle + std::f32::consts::PI / 2.0).rem_euclid(2.0 * std::f32::consts::PI);
-                    let color = if angle_from_top <= percentage * 2.0 * std::f32::consts::PI {
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq > inner_sq && dist_sq <= outer_sq {
+                    let angle_from_top = (dy.atan2(dx) + half_pi).rem_euclid(two_pi);
+                    let color = if angle_from_top <= cutoff {
                         if percentage <= 0.2 && !charging {
                             Rgba([243u8, 139u8, 168u8, 255u8]) // Mocha Red #f38ba8
                         } else {
@@ -301,7 +320,7 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
                 .sum();
             let x = ((width as f32 - symbol_width) / 2.0).max(0.0) as i32;
             let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
-            draw_text_mut(&mut img, color, x, y, scale, &font, symbol);
+            draw_text_mut(&mut img, color, x, y, scale, font, symbol);
         }
     } else {
         let scale = PxScale::from(46.0);
@@ -319,7 +338,7 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
         let x = ((width as f32 - text_width) / 2.0).max(0.0) as i32;
         let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
 
-        draw_text_mut(&mut img, color, x, y, scale, &font, text);
+        draw_text_mut(&mut img, color, x, y, scale, font, text);
     }
 
     let mut data = Vec::with_capacity((width * height * 4) as usize);
@@ -330,9 +349,13 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
         data.push(pixel[2]);
     }
 
-    Icon {
+    let icon = Icon {
         width: width as i32,
         height: height as i32,
         data,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((text.to_string(), text_mode, charging, icon.clone()));
     }
+    icon
 }

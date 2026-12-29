@@ -16,28 +16,30 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-fn decrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
-    let cipher = Aes128::new(&Array::from(*key));
+fn decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [u8; 16] {
     let mut block = Array::from(*data);
     cipher.decrypt_block(&mut block);
     block.into()
 }
 
 fn verify_rpa(addr: &str, irk: &[u8; 16]) -> bool {
-    let rpa: Vec<u8> = addr
-        .split(':')
-        .map(|s| u8::from_str_radix(s, 16).unwrap())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if rpa.len() != 6 {
+    let mut rpa = [0u8; 6];
+    let mut count = 0usize;
+    for part in addr.split(':') {
+        if count >= 6 {
+            return false;
+        }
+        let Ok(byte) = u8::from_str_radix(part, 16) else {
+            return false;
+        };
+        rpa[5 - count] = byte;
+        count += 1;
+    }
+    if count != 6 {
         return false;
     }
-    let prand_slice = &rpa[3..6];
-    let prand: [u8; 3] = prand_slice.try_into().unwrap();
-    let hash_slice = &rpa[0..3];
-    let hash: [u8; 3] = hash_slice.try_into().unwrap();
+    let prand: [u8; 3] = [rpa[3], rpa[4], rpa[5]];
+    let hash: [u8; 3] = [rpa[0], rpa[1], rpa[2]];
     let computed_hash = ah(irk, &prand);
     debug!(
         "Verifying RPA: addr={}, hash={:?}, computed_hash={:?}",
@@ -60,6 +62,7 @@ pub async fn start_le_monitor(
 
     let mut verified_macs: HashMap<Address, String> = HashMap::new();
     let mut failed_macs: HashSet<Address> = HashSet::new();
+    let mut watched_macs: HashSet<Address> = HashSet::new();
     let connecting_macs = Arc::new(Mutex::new(HashSet::<Address>::new()));
 
     let pattern = Pattern {
@@ -142,22 +145,23 @@ pub async fn start_le_monitor(
                 matched_enc_key = Some(enc_key_bytes.as_slice().try_into().unwrap());
             }
 
-            if matched_airpods_mac.is_some() {
+            if matched_airpods_mac.is_some() && watched_macs.insert(addr) {
                 let mut events = dev.events().await?;
                 let battery_tx_clone = battery_tx.clone();
                 let connecting_macs_clone = Arc::clone(&connecting_macs);
+                let cipher = matched_enc_key.map(|key| Aes128::new(&Array::from(key)));
                 tokio::spawn(async move {
                     while let Some(ev) = events.next().await {
                         match ev {
                             bluer::DeviceEvent::PropertyChanged(prop) => {
                                 if let bluer::DeviceProperty::ManufacturerData(data) = prop
-                                    && let Some(enc_key) = &matched_enc_key
+                                    && let Some(cipher) = &cipher
                                     && let Some(apple_data) = data.get(&76)
                                     && apple_data.len() > 20
                                 {
                                     let last_16: [u8; 16] =
                                         apple_data[apple_data.len() - 16..].try_into().unwrap();
-                                    let decrypted = decrypt(enc_key, &last_16);
+                                    let decrypted = decrypt_with_cipher(cipher, &last_16);
                                     debug!(
                                         "Decrypted data from airpods_mac {}: {}",
                                         matched_airpods_mac
@@ -188,26 +192,21 @@ pub async fn start_le_monitor(
                                         if auto_connect {
                                             let real_address =
                                                 Address::from_str(&addr_str).unwrap();
-                                            let mut cm = connecting_macs_clone.lock().await;
-                                            if cm.contains(&real_address) {
+                                            let should_connect = {
+                                                let mut cm = connecting_macs_clone.lock().await;
+                                                cm.insert(real_address)
+                                            };
+                                            if !should_connect {
                                                 info!(
                                                     "Already connecting to {}, skipping duplicate attempt.",
                                                     matched_airpods_mac.as_ref().unwrap()
                                                 );
-                                                return;
+                                                continue;
                                             }
-                                            cm.insert(real_address);
-                                            // let adapter_clone = adapter_monitor_clone.clone();
-                                            // let real_device = adapter_clone.device(real_address).unwrap();
                                             info!(
                                                 "AirPods are disconnected, attempting to connect to {}",
                                                 matched_airpods_mac.as_ref().unwrap()
                                             );
-                                            // if let Err(e) = real_device.connect().await {
-                                            //     info!("Failed to connect to AirPods {}: {}", matched_airpods_mac.as_ref().unwrap(), e);
-                                            // } else {
-                                            //     info!("Successfully connected to AirPods {}", matched_airpods_mac.as_ref().unwrap());
-                                            // }
                                             // call bluetoothctl connect <mac> for now, I don't know why bluer connect isn't working
                                             let output =
                                                 tokio::process::Command::new("bluetoothctl")
@@ -215,6 +214,10 @@ pub async fn start_le_monitor(
                                                     .arg(matched_airpods_mac.as_ref().unwrap())
                                                     .output()
                                                     .await;
+                                            connecting_macs_clone
+                                                .lock()
+                                                .await
+                                                .remove(&real_address);
                                             match output {
                                                 Ok(output) => {
                                                     if output.status.success() {
@@ -222,7 +225,6 @@ pub async fn start_le_monitor(
                                                             "Successfully connected to AirPods {}",
                                                             matched_airpods_mac.as_ref().unwrap()
                                                         );
-                                                        cm.remove(&real_address);
                                                     } else {
                                                         let stderr =
                                                             String::from_utf8_lossy(&output.stderr);
@@ -241,10 +243,6 @@ pub async fn start_le_monitor(
                                                     );
                                                 }
                                             }
-                                            info!(
-                                                "Auto-connect is disabled for {}, not attempting to connect.",
-                                                matched_airpods_mac.as_ref().unwrap()
-                                            );
                                         }
                                     }
 

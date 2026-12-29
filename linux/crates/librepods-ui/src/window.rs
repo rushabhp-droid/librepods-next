@@ -66,7 +66,7 @@ struct UiState {
 impl UiState {
     fn spawn_airpods_cmd(&self, mac: String, id: ControlCommandIdentifiers, payload: Vec<u8>) {
         let managers = Arc::clone(&self.device_managers);
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         self.tokio_handle.spawn(async move {
             let res = async {
                 let guard = managers.read().await;
@@ -85,17 +85,13 @@ impl UiState {
             let _ = tx.send(res);
         });
         let overlay = self.toast_overlay.clone();
-        glib::timeout_add_local(Duration::from_millis(20), move || match rx.try_recv() {
-            Ok(Err(err)) => {
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Err(err)) = rx.await {
                 error!("{}", err);
                 let toast = adw::Toast::new(&err);
                 toast.set_timeout(4);
                 overlay.add_toast(toast);
-                glib::ControlFlow::Break
             }
-            Ok(Ok(())) => glib::ControlFlow::Break,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
         });
     }
 
@@ -288,7 +284,7 @@ impl UiState {
                     Self::rebuild_rail(&rc_ren);
                     let handle = rc_ren.borrow().tokio_handle.clone();
                     let overlay = rc_ren.borrow().toast_overlay.clone();
-                    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+                    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
                     handle.spawn(async move {
                         let res = async {
                             let guard = managers.read().await;
@@ -306,26 +302,19 @@ impl UiState {
                         .await;
                         let _ = tx.send(res);
                     });
-                    glib::timeout_add_local(Duration::from_millis(20), move || {
-                        match rx.try_recv() {
+                    glib::MainContext::default().spawn_local(async move {
+                        match rx.await {
                             Ok(Ok(())) => {
                                 let toast = adw::Toast::new("Device renamed");
                                 toast.set_timeout(2);
                                 overlay.add_toast(toast);
-                                glib::ControlFlow::Break
                             }
                             Ok(Err(err)) => {
                                 let toast = adw::Toast::new(&err);
                                 toast.set_timeout(4);
                                 overlay.add_toast(toast);
-                                glib::ControlFlow::Break
                             }
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                glib::ControlFlow::Break
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                glib::ControlFlow::Continue
-                            }
+                            Err(_) => {}
                         }
                     });
                 });
@@ -370,7 +359,7 @@ impl UiState {
                             st.toast_overlay.clone(),
                         )
                     };
-                    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+                    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
                     handle.spawn(async move {
                         let res = async {
                             let guard = managers.read().await;
@@ -405,20 +394,11 @@ impl UiState {
                         .await;
                         let _ = tx.send(res);
                     });
-                    glib::timeout_add_local(Duration::from_millis(20), move || {
-                        match rx.try_recv() {
-                            Ok(Err(err)) => {
-                                let toast = adw::Toast::new(&err);
-                                toast.set_timeout(4);
-                                overlay.add_toast(toast);
-                                glib::ControlFlow::Break
-                            }
-                            Ok(Ok(())) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                glib::ControlFlow::Break
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                glib::ControlFlow::Continue
-                            }
+                    glib::MainContext::default().spawn_local(async move {
+                        if let Ok(Err(err)) = rx.await {
+                            let toast = adw::Toast::new(&err);
+                            toast.set_timeout(4);
+                            overlay.add_toast(toast);
                         }
                     });
                 });
@@ -642,84 +622,82 @@ impl UiState {
 
     fn refresh_paired_devices(rc_self: &Rc<RefCell<Self>>) {
         let handle = rc_self.borrow().tokio_handle.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<(Address, String)>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<(Address, String)>>();
         handle.spawn(async move {
             let list = load_paired_devices().await;
             let _ = tx.send(list);
         });
         let rc_cb = rc_self.clone();
-        glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
-            Ok(paired) => {
-                let (existing, group, old_list) = {
-                    let mut st = rc_cb.borrow_mut();
-                    (
-                        st.devices_list.clone(),
-                        st.add_device_group.clone(),
-                        st.add_device_list.take(),
-                    )
-                };
-                if let Some(prev) = old_list {
-                    group.remove(&prev);
-                }
-
-                let mut added_any = false;
-                let list_box = gtk::ListBox::new();
-                list_box.add_css_class("boxed-list");
-                list_box.set_selection_mode(gtk::SelectionMode::None);
-
-                for (addr, name) in paired {
-                    let mac = addr.to_string();
-                    if existing.contains_key(&mac) {
-                        continue;
-                    }
-                    added_any = true;
-                    let row = adw::ActionRow::builder()
-                        .title(glib::markup_escape_text(&name))
-                        .subtitle(&mac)
-                        .build();
-                    let add_btn = gtk::Button::with_label("Add");
-                    add_btn.add_css_class("suggested-action");
-                    add_btn.set_valign(gtk::Align::Center);
-                    let rc_add = rc_cb.clone();
-                    let mac_add = mac.clone();
-                    let name_add = name.clone();
-                    add_btn.connect_clicked(move |_| {
-                        {
-                            let mut st = rc_add.borrow_mut();
-                            st.devices_list.insert(
-                                mac_add.clone(),
-                                DeviceData {
-                                    name: name_add.clone(),
-                                    type_: DeviceType::Nothing,
-                                    information: None,
-                                },
-                            );
-                            save_devices_map(&st.devices_list);
-                        }
-                        Self::rebuild_rail(&rc_add);
-                        let toast = adw::Toast::new(&format!("Added {}", name_add));
-                        toast.set_timeout(2);
-                        rc_add.borrow().toast_overlay.add_toast(toast);
-                        Self::select_page(&rc_add, ActivePage::Device(mac_add.clone()));
-                    });
-                    row.add_suffix(&add_btn);
-                    list_box.append(&row);
-                }
-
-                if !added_any {
-                    let empty = adw::ActionRow::builder()
-                        .title("No new paired devices found")
-                        .subtitle("Pair your earbuds in Bluetooth settings first.")
-                        .build();
-                    list_box.append(&empty);
-                }
-
-                group.add(&list_box);
-                rc_cb.borrow_mut().add_device_list = Some(list_box);
-                glib::ControlFlow::Break
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(paired) = rx.await else {
+                return;
+            };
+            let (existing, group, old_list) = {
+                let mut st = rc_cb.borrow_mut();
+                (
+                    st.devices_list.clone(),
+                    st.add_device_group.clone(),
+                    st.add_device_list.take(),
+                )
+            };
+            if let Some(prev) = old_list {
+                group.remove(&prev);
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+
+            let mut added_any = false;
+            let list_box = gtk::ListBox::new();
+            list_box.add_css_class("boxed-list");
+            list_box.set_selection_mode(gtk::SelectionMode::None);
+
+            for (addr, name) in paired {
+                let mac = addr.to_string();
+                if existing.contains_key(&mac) {
+                    continue;
+                }
+                added_any = true;
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&name))
+                    .subtitle(&mac)
+                    .build();
+                let add_btn = gtk::Button::with_label("Add");
+                add_btn.add_css_class("suggested-action");
+                add_btn.set_valign(gtk::Align::Center);
+                let rc_add = rc_cb.clone();
+                let mac_add = mac.clone();
+                let name_add = name.clone();
+                add_btn.connect_clicked(move |_| {
+                    {
+                        let mut st = rc_add.borrow_mut();
+                        st.devices_list.insert(
+                            mac_add.clone(),
+                            DeviceData {
+                                name: name_add.clone(),
+                                type_: DeviceType::Nothing,
+                                information: None,
+                            },
+                        );
+                        save_devices_map(&st.devices_list);
+                    }
+                    Self::rebuild_rail(&rc_add);
+                    let toast = adw::Toast::new(&format!("Added {}", name_add));
+                    toast.set_timeout(2);
+                    rc_add.borrow().toast_overlay.add_toast(toast);
+                    Self::select_page(&rc_add, ActivePage::Device(mac_add.clone()));
+                });
+                row.add_suffix(&add_btn);
+                list_box.append(&row);
+            }
+
+            if !added_any {
+                let empty = adw::ActionRow::builder()
+                    .title("No new paired devices found")
+                    .subtitle("Pair your earbuds in Bluetooth settings first.")
+                    .build();
+                list_box.append(&empty);
+            }
+
+            group.add(&list_box);
+            rc_cb.borrow_mut().add_device_list = Some(list_box);
         });
     }
 }
@@ -1044,16 +1022,15 @@ pub fn start_ui(
             .content_stack
             .set_visible_child_name("empty");
 
-        // Drain BluetoothUIMessage channel on GTK main loop
+        // Drain BluetoothUIMessage channel on GTK main loop without polling
         if let Some(mut rx) = rx_slot.borrow_mut().take() {
             let rc_bt = ui_state.clone();
             let app_cb = app.clone();
             let win_cb = window.clone();
-            glib::timeout_add_local(Duration::from_millis(25), move || {
-                while let Ok(msg) = rx.try_recv() {
+            glib::MainContext::default().spawn_local(async move {
+                while let Some(msg) = rx.recv().await {
                     UiState::handle_bt_message(&rc_bt, &app_cb, &win_cb, msg);
                 }
-                glib::ControlFlow::Continue
             });
         }
 

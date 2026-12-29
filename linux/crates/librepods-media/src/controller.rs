@@ -118,12 +118,38 @@ impl MediaController {
         control_tx: tokio::sync::mpsc::UnboundedSender<(ControlCommandIdentifiers, Vec<u8>)>,
     ) {
         info!("Starting playback listener loop");
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        let (playing_tx, mut playing_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let aacp_for_stop = aacp_manager.clone();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop_flag);
 
-            let is_playing = tokio::task::spawn_blocking(Self::check_if_playing)
-                .await
-                .unwrap_or(false);
+        // Reuse a single persistent D-Bus session connection instead of opening a
+        // new connection every 500 ms.
+        std::thread::Builder::new()
+            .name("librepods-mpris".into())
+            .spawn(move || {
+                let mut conn_opt = Connection::new_session().ok();
+                while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    if conn_opt.is_none() {
+                        conn_opt = Connection::new_session().ok();
+                    }
+                    let is_playing = conn_opt
+                        .as_ref()
+                        .map(Self::check_if_playing_with_conn)
+                        .unwrap_or(false);
+                    if playing_tx.send(is_playing).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+            })
+            .ok();
+
+        while let Some(is_playing) = playing_rx.recv().await {
+            if aacp_for_stop.state.lock().await.sender.is_none() {
+                info!("AACP sender closed, stopping playback listener loop");
+                break;
+            }
 
             let mut state = self.state.lock().await;
             let was_playing = state.is_playing;
@@ -170,15 +196,12 @@ impl MediaController {
                 debug!("completed playback takeover process");
             }
         }
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn check_if_playing() -> bool {
-        let conn = match Connection::new_session() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        Self::list_mpris_services(&conn).iter().any(|service| {
-            let proxy = conn.with_proxy(service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
+    fn check_if_playing_with_conn(conn: &Connection) -> bool {
+        Self::list_mpris_services(conn).iter().any(|service| {
+            let proxy = conn.with_proxy(service, "/org/mpris/MediaPlayer2", Duration::from_secs(2));
             proxy
                 .get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
                 .map(|s| s == "Playing")
