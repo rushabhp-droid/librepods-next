@@ -9,7 +9,7 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 - **Noise Control Modes:** Switch between Off, Transparency, Adaptive, and Noise Cancellation on supported models, plus Adaptive Audio strength and Listening Mode cycle configuration.
 - **Audio & Calls:** Conversational Awareness, Personalized Volume, Volume Swipe, Mic Mode, Call Management, Ear Detection, Automatic Connection, Sleep Detection, In-Case Tone, and Hearing Aid toggles (hardware/model dependent).
 - **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS/PulseAudio.
-- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with Catppuccin Mocha (Dark) and Catppuccin Latte (Light) themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.kavishdevar.librepods.desktop`).
+- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with Catppuccin Mocha (Dark) and Catppuccin Latte (Light) themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
 
 ## Workspace Architecture
 
@@ -92,7 +92,7 @@ cargo test --workspace --manifest-path linux/Cargo.toml
 
 - Settings: `$XDG_CONFIG_HOME/librepods/app_settings.json` (defaults to `~/.config/librepods/app_settings.json`, automatically migrates legacy `$XDG_DATA_HOME/librepods/app_settings.json`)
 - Cached devices: `$XDG_DATA_HOME/librepods/devices.json`
-- Launch at Login entry: `$XDG_CONFIG_HOME/autostart/me.kavishdevar.librepods.desktop` (uses `$APPIMAGE` when running from an AppImage)
+- Launch at Login entry: `$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop` (uses `$APPIMAGE` when running from an AppImage)
 
 ## Packaging
 
@@ -119,10 +119,10 @@ cd linux
 just tarball local
 ```
 
-Then uncomment the local `path:` source in `flatpak/me.kavishdevar.librepods.yaml` (commenting out the remote `url:`/`sha256:`) and run:
+Then uncomment the local `path:` source in `flatpak/me.rushabhp.librepods.yaml` (commenting out the remote `url:`/`sha256:`) and run:
 
 ```bash
-flatpak-builder --user --install --force-clean build-dir flatpak/me.kavishdevar.librepods.yaml
+flatpak-builder --user --install --force-clean build-dir flatpak/me.rushabhp.librepods.yaml
 ```
 
 > [!NOTE]

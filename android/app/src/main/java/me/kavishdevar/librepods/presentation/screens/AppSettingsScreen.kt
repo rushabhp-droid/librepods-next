@@ -423,7 +423,7 @@ fun AppSettingsScreen(
                             else -> "GitHub"
                         }
                     )
-                    val url = "https://github.com/rushabhp-droid/librepods/issues/new" +
+                    val url = "https://github.com/rushabhp-droid/librepods-next/issues/new" +
                         "?template=01-bug-report-android.yml" +
                         "&app-source=$appSource" +
                         "&app-version=$appVersion" +

@@ -1,11 +1,11 @@
 # Maintainer: LibrePods contributors
 pkgname=librepods-git
 _pkgname=librepods
-pkgver=0.1.0.r0.g0000000
+pkgver=0.1.0.r741.gaef1061
 pkgrel=1
 pkgdesc='Unlock Apple AirPods features on Linux (Rust + GTK4/libadwaita)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/rushabhp-droid/librepods'
+url='https://github.com/rushabhp-droid/librepods-next'
 license=('AGPL-3.0-only')
 depends=(
   'bluez'
@@ -63,7 +63,7 @@ check() {
 
 package() {
   cd "${srcdir}/${_pkgname}"
-  local app_id='me.kavishdevar.librepods'
+  local app_id='me.rushabhp.librepods'
 
   install -Dm755 "linux/target/release/${_pkgname}" \
     "${pkgdir}/usr/bin/${_pkgname}"

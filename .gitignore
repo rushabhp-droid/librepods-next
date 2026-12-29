@@ -655,6 +655,14 @@ obj/
 # End of https://www.toptal.com/developers/gitignore/api/qt,c++,clion,kotlin,python,android,pycharm,androidstudio,visualstudiocode,linux
 linux/.qmlls.ini
 
+# Linux packaging artifacts
+linux/.appdir_path
+linux/dist/
+linux/arch/*.pkg.tar.zst
+linux/arch/pkg/
+linux/arch/src/
+linux/arch/librepods/
+
 # Nix
 result
 result-*

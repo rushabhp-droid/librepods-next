@@ -10,17 +10,17 @@
 </picture>
 
 <div align="center" style="margin: 20px 0px;">
-<a href="https://github.com/kavishdevar/librepods/releases/latest">
-  <img src="https://img.shields.io/github/downloads/kavishdevar/librepods/total?label=GitHub%20Downloads" />
+<a href="https://github.com/rushabhp-droid/librepods-next/releases/latest">
+  <img src="https://img.shields.io/github/downloads/rushabhp-droid/librepods-next/total?label=GitHub%20Downloads" />
 </a>
-<a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-android.yml">
-  <img src="https://github.com/kavishdevar/librepods/actions/workflows/ci-android.yml/badge.svg" />
+<a href="https://github.com/rushabhp-droid/librepods-next/actions/workflows/ci-android.yml">
+  <img src="https://github.com/rushabhp-droid/librepods-next/actions/workflows/ci-android.yml/badge.svg" />
 </a>
-<a href="https://github.com/kavishdevar/librepods/actions/workflows/ci-linux.yml">
-  <img src="https://img.shields.io/github/actions/workflow/status/kavishdevar/librepods/ci-linux.yml?label=Linux%20CI" />
+<a href="https://github.com/rushabhp-droid/librepods-next/actions/workflows/ci-linux.yml">
+  <img src="https://img.shields.io/github/actions/workflow/status/rushabhp-droid/librepods-next/ci-linux.yml?label=Linux%20CI" />
 </a>
-<a href="https://github.com/kavishdevar/librepods/issues">
-  <img src="https://img.shields.io/github/issues/kavishdevar/librepods" />  
+<a href="https://github.com/rushabhp-droid/librepods-next/issues">
+  <img src="https://img.shields.io/github/issues/rushabhp-droid/librepods-next" />  
 </a>
 <a href="https://discord.gg/HhG4ycVum4">
   <img src="https://img.shields.io/discord/1441416992027574375?logoColor=white&color=5865F2&label=Discord" />

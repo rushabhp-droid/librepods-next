@@ -80,18 +80,18 @@
 
               postInstall = ''
                 install -Dm644 assets/icon.png \
-                  "$out/share/icons/hicolor/256x256/apps/me.kavishdevar.librepods.png"
-                install -Dm644 assets/me.kavishdevar.librepods.desktop \
-                  "$out/share/applications/me.kavishdevar.librepods.desktop"
-                install -Dm644 flatpak/me.kavishdevar.librepods.metainfo.xml \
-                  "$out/share/metainfo/me.kavishdevar.librepods.metainfo.xml"
+                  "$out/share/icons/hicolor/256x256/apps/me.rushabhp.librepods.png"
+                install -Dm644 assets/me.rushabhp.librepods.desktop \
+                  "$out/share/applications/me.rushabhp.librepods.desktop"
+                install -Dm644 flatpak/me.rushabhp.librepods.metainfo.xml \
+                  "$out/share/metainfo/me.rushabhp.librepods.metainfo.xml"
               '';
 
               meta = {
                 description = "AirPods liberated from Apple's ecosystem";
-                homepage = "https://github.com/rushabhp-droid/librepods";
+                homepage = "https://github.com/rushabhp-droid/librepods-next";
                 license = pkgs.lib.licenses.agpl3Only;
-                maintainers = [ "kavishdevar" ];
+                maintainers = [ "rushabhp" ];
                 platforms = pkgs.lib.platforms.linux;
                 mainProgram = "librepods";
               };

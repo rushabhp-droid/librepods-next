@@ -64,8 +64,8 @@ jobs:
       - name: Validate desktop and AppStream metadata
         working-directory: linux
         run: |
-          desktop-file-validate assets/me.kavishdevar.librepods.desktop
-          appstreamcli validate --no-net flatpak/me.kavishdevar.librepods.metainfo.xml
+          desktop-file-validate assets/me.rushabhp.librepods.desktop
+          appstreamcli validate --no-net flatpak/me.rushabhp.librepods.metainfo.xml
 
       - name: Format, Clippy, and Tests
         working-directory: linux

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-const DESKTOP_FILENAME: &str = "me.kavishdevar.librepods.desktop";
+const DESKTOP_FILENAME: &str = "me.rushabhp.librepods.desktop";
 
 pub fn get_autostart_path() -> PathBuf {
     let config_dir = std::env::var("XDG_CONFIG_HOME")
@@ -33,7 +33,7 @@ pub fn build_autostart_desktop_entry(exec_path: &Path) -> String {
          Name=LibrePods\n\
          Comment=Control your AirPods on Linux\n\
          Exec={quoted_exec} --start-minimized\n\
-         Icon=me.kavishdevar.librepods\n\
+         Icon=me.rushabhp.librepods\n\
          Terminal=false\n\
          Categories=Utility;\n\
          X-GNOME-Autostart-enabled=true\n"

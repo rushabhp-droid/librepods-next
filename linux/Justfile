@@ -1,8 +1,8 @@
 APP_NAME := "librepods"
-APP_ID := "me.kavishdevar.librepods"
-DESKTOP_FILE := "assets/me.kavishdevar.librepods.desktop"
+APP_ID := "me.rushabhp.librepods"
+DESKTOP_FILE := "assets/me.rushabhp.librepods.desktop"
 ICON_FILE := "assets/icon.png"
-METAINFO_FILE := "flatpak/me.kavishdevar.librepods.metainfo.xml"
+METAINFO_FILE := "flatpak/me.rushabhp.librepods.metainfo.xml"
 PREFIX := env_var_or_default("PREFIX", "/usr/local")
 DESTDIR := env_var_or_default("DESTDIR", "")
 
@@ -115,6 +115,26 @@ tarball version:
         --transform "s,^,librepods-v{{version}}/," \
         Cargo.toml Cargo.lock src crates assets flatpak vendor .cargo
     echo "Created: dist/${TAR}"
+
+bump-version version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ver="{{version}}"
+    ver="${ver#v}"
+    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+        echo "Invalid version '$ver' (expected semver like 0.2.0 or 0.2.0-rc.1)" >&2
+        exit 1
+    fi
+
+    sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${ver}\"/" Cargo.toml
+    sed -i -E "s|^pkgver=.*|pkgver=${ver}.r0.g0000000|" arch/PKGBUILD
+    sed -i -E "s|releases/download/linux-v[^/]+/librepods-v.*-source\.tar\.gz|releases/download/linux-v${ver}/librepods-v${ver}-source.tar.gz|" flatpak/{{APP_ID}}.yaml
+
+    echo "Updated version to ${ver} in:"
+    echo "  - linux/Cargo.toml"
+    echo "  - linux/arch/PKGBUILD"
+    echo "  - linux/flatpak/{{APP_ID}}.yaml"
+    echo "Next steps: refresh Cargo.lock (cargo check), publish tag linux-v${ver}, and update sha256 in linux/flatpak/{{APP_ID}}.yaml."
 
 clean:
     cargo clean

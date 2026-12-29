@@ -712,7 +712,7 @@ pub fn start_ui(
     tokio_handle: tokio::runtime::Handle,
 ) {
     let app = adw::Application::builder()
-        .application_id("me.kavishdevar.librepods")
+        .application_id("me.rushabhp.librepods")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
 

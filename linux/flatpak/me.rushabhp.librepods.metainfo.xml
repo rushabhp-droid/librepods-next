@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>me.kavishdevar.librepods</id>
+  <id>me.rushabhp.librepods</id>
 
   <name>LibrePods</name>
   <summary>Liberate AirPods from Apple&apos;s ecosystem</summary>
@@ -8,7 +8,7 @@
   <metadata_license>CC-BY-SA-4.0</metadata_license>
   <project_license>AGPL-3.0-only</project_license>
 
-  <developer id="me.kavishdevar">
+  <developer id="me.rushabhp">
     <name>LibrePods contributors</name>
   </developer>
 
@@ -26,7 +26,7 @@
     </ul>
   </description>
 
-  <launchable type="desktop-id">me.kavishdevar.librepods.desktop</launchable>
+  <launchable type="desktop-id">me.rushabhp.librepods.desktop</launchable>
 
   <provides>
     <binary>librepods</binary>
@@ -36,15 +36,15 @@
     <category>Utility</category>
   </categories>
 
-  <url type="homepage">https://github.com/rushabhp-droid/librepods</url>
-  <url type="bugtracker">https://github.com/rushabhp-droid/librepods/issues</url>
+  <url type="homepage">https://github.com/rushabhp-droid/librepods-next</url>
+  <url type="bugtracker">https://github.com/rushabhp-droid/librepods-next/issues</url>
 
   <content_rating type="oars-1.1" />
 
   <screenshots>
     <screenshot type="default">
       <caption>LibrePods main control window</caption>
-      <image>https://raw.githubusercontent.com/rushabhp-droid/librepods/refs/heads/main/linux/imgs/main-app.png</image>
+      <image>https://raw.githubusercontent.com/rushabhp-droid/librepods-next/refs/heads/main/linux/imgs/main-app.png</image>
     </screenshot>
   </screenshots>
 </component>
