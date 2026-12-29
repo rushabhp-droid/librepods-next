@@ -2,6 +2,9 @@
 > librepods.org is not an official website of the LibrePods project. It inaccurately claims to be the official website of the project by claiming copyrights and using the LibrePods logo in the footer. And at the same time, they say that the project is not affiliated with the LibrePods project or its developers.
 > 
 > Please report any other such websites to [me@kavish.xyz](mailto:me@kavish.xyz)
+
+> [!NOTE]
+> **Fork notice:** `librepods-next` is a fork of the original [LibrePods](https://github.com/kavishdevar/librepods) project created and owned by **Kavish Devar** ([@kavishdevar](https://github.com/kavishdevar)). All original reverse engineering, protocol design, and core implementation credit goes to him and the upstream LibrePods contributors.
  
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./imgs/banner-dark.png" />
