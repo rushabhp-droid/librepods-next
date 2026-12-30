@@ -149,7 +149,6 @@ impl ProximityKeyType {
     }
 }
 
-#[allow(clippy::enum_variant_names)]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StemPressType {
@@ -311,9 +310,7 @@ pub enum AACPEvent {
     ControlCommand(ControlCommandStatus),
     EarDetection(Vec<EarDetectionStatus>, Vec<EarDetectionStatus>),
     ConversationalAwareness(u8),
-    #[allow(dead_code)]
     ProximityKeys(Vec<(u8, Vec<u8>)>),
-    #[allow(dead_code)]
     AudioSource(AudioSource),
     ConnectedDevices(Vec<ConnectedDevice>, Vec<ConnectedDevice>),
     OwnershipToFalseRequest,
@@ -327,9 +324,36 @@ pub struct AirPodsLEKeys {
     pub enc_key: String,
 }
 
+/// Parses a colon-separated 6-byte MAC address in reversed (little-endian) byte order.
+pub fn parse_mac_reversed(mac: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut count = 0usize;
+    for part in mac.split(':') {
+        if count >= 6 {
+            return None;
+        }
+        let byte = u8::from_str_radix(part, 16).ok()?;
+        out[5 - count] = byte;
+        count += 1;
+    }
+    (count == 6).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_mac_reversed_without_allocating() {
+        assert_eq!(parse_mac_reversed("not-a-mac"), None);
+        assert_eq!(parse_mac_reversed("AA:BB:CC:DD:EE"), None);
+        assert_eq!(parse_mac_reversed("AA:BB:CC:DD:EE:FF:00"), None);
+        assert_eq!(parse_mac_reversed("AA:BB:CC:DD:EE:ZZ"), None);
+        assert_eq!(
+            parse_mac_reversed("D0:57:7E:D8:01:84"),
+            Some([0x84, 0x01, 0xD8, 0x7E, 0x57, 0xD0])
+        );
+    }
 
     #[test]
     fn parses_microphone_stream_packet_frames() {

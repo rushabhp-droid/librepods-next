@@ -8,7 +8,9 @@ use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::message::MatchRule;
 use devices::airpods::AirPodsDevice;
 use ksni::TrayMethods;
-use librepods_bluetooth::discovery::{find_connected_airpods, find_other_managed_devices};
+use librepods_bluetooth::discovery::{
+    AIRPODS_SERVICE_UUID_STR, find_connected_airpods, find_other_managed_devices,
+};
 use librepods_bluetooth::le::start_le_monitor;
 use librepods_bluetooth::managers::DeviceManagers;
 use librepods_core::models::{DeviceData, DeviceType};
@@ -310,12 +312,7 @@ async fn async_main(
                 let generation = next_generation(&device_generations, &addr_str);
                 tokio::spawn(async move {
                     if type_ == DeviceType::Nothing {
-                        match devices::nothing::NothingDevice::new(
-                            device.address(),
-                            ui_tx_clone.clone(),
-                        )
-                        .await
-                        {
+                        match devices::nothing::NothingDevice::new(device.address()).await {
                             Ok(dev) => {
                                 let mut managers = device_managers.write().await;
                                 let is_current = {
@@ -404,7 +401,6 @@ async fn async_main(
                     let Ok(uuids) = proxy.get::<Vec<String>>("org.bluez.Device1", "UUIDs") else {
                         return true;
                     };
-                    let target_uuid = "74ec2172-0bad-4d01-8f77-997b2be0722a";
 
                     let Ok(addr_str) = proxy.get::<String>("org.bluez.Device1", "Address") else {
                         return true;
@@ -459,9 +455,7 @@ async fn async_main(
                         let active_nothing_clone = active_nothing.clone();
                         let gens_clone = device_generations.clone();
                         tokio_handle.spawn(async move {
-                            match devices::nothing::NothingDevice::new(addr, ui_tx_clone.clone())
-                                .await
-                            {
+                            match devices::nothing::NothingDevice::new(addr).await {
                                 Ok(dev) => {
                                     let mut managers = device_managers.write().await;
                                     let is_current = {
@@ -503,7 +497,10 @@ async fn async_main(
                         return true;
                     }
 
-                    if !uuids.iter().any(|u| u.to_lowercase() == target_uuid) {
+                    if !uuids
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(AIRPODS_SERVICE_UUID_STR))
+                    {
                         return true;
                     }
                     let name = proxy

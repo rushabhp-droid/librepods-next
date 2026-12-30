@@ -15,26 +15,35 @@ style = "warn"
 complexity = "warn"
 perf = "warn"
 
+[workspace.dependencies]
+aes = "0.9.0-rc.4"
+bluer = { version = "0.17.4", features = ["bluetoothd"] }
+dbus = "0.9.10"
+ksni = "0.3.1"
+log = "0.4.29"
+serde_json = "1.0"
+tokio = { version = "1.50.0", features = ["rt", "sync"] }
+
 [package]
 name = "librepods"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [lints]
 workspace = true
 
 [dependencies]
-bluer = { version = "0.17.4", features = ["full"] }
+bluer = { workspace = true }
 clap = { version = "4.6.0", features = ["derive"] }
-dbus = "0.9.10"
+dbus = { workspace = true }
 env_logger = { version = "0.11.10", features = ["auto-color"] }
-ksni = "0.3.1"
+ksni = { workspace = true }
 librepods-bluetooth = { path = "crates/librepods-bluetooth" }
 librepods-core = { path = "crates/librepods-core" }
 librepods-media = { path = "crates/librepods-media" }
 librepods-ui = { path = "crates/librepods-ui" }
-log = "0.4.29"
-tokio = { version = "1.50.0", features = ["full"] }
+log = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [profile.release]
 opt-level = "s"

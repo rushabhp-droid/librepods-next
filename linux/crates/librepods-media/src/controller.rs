@@ -35,11 +35,6 @@ struct MediaControllerState {
     paused_by_app_services: Vec<String>,
     device_index: Option<u32>,
     cached_a2dp_profile: String,
-    old_in_ear_data: Vec<bool>,
-    user_played_the_media: bool,
-    i_paused_the_media: bool,
-    ear_detection_enabled: bool,
-    disconnect_when_not_wearing: bool,
     conv_original_volume: Option<u32>,
     conv_conversation_started: bool,
     conv_generation: u64,
@@ -55,11 +50,6 @@ impl MediaControllerState {
             paused_by_app_services: Vec::new(),
             device_index: None,
             cached_a2dp_profile: String::new(),
-            old_in_ear_data: vec![false, false],
-            user_played_the_media: false,
-            i_paused_the_media: false,
-            ear_detection_enabled: true,
-            disconnect_when_not_wearing: true,
             conv_original_volume: None,
             conv_conversation_started: false,
             conv_generation: 0,
@@ -116,7 +106,7 @@ impl MediaController {
         let stop_thread = Arc::clone(&stop_flag);
 
         // Reuse a single persistent D-Bus session connection instead of opening a
-        // new connection every 500 ms.
+        // new connection every 1000 ms.
         std::thread::Builder::new()
             .name("librepods-mpris".into())
             .spawn(move || {
@@ -243,44 +233,13 @@ impl MediaController {
             in_ear, old_all_out, new_has_at_least_one_in, new_all_out
         );
 
-        {
-            let state = self.state.lock().await;
-            if !state.ear_detection_enabled {
-                debug!("Ear detection disabled, skipping");
-                return;
-            }
-        }
-
         if new_has_at_least_one_in && old_all_out {
-            debug!("Condition met: buds inserted, activating A2DP and checking play state");
+            debug!("Condition met: buds inserted, activating A2DP");
             self.activate_a2dp_profile().await;
-            {
-                let mut state = self.state.lock().await;
-                if state.is_playing {
-                    state.user_played_the_media = true;
-                    debug!("Set user_played_the_media to true as media was playing");
-                }
-            }
         } else if new_all_out {
-            debug!("Condition met: buds removed, pausing media");
+            debug!("Condition met: buds removed, pausing media and deactivating A2DP");
             self.pause().await;
-            {
-                let state = self.state.lock().await;
-                if state.disconnect_when_not_wearing {
-                    debug!("Disconnect when not wearing enabled, deactivating A2DP");
-                    drop(state);
-                    self.deactivate_a2dp_profile().await;
-                }
-            }
-        }
-
-        let reset_user_played = (old_in_ear_data.iter().any(|&b| !b)
-            && new_in_ear_data.iter().all(|&b| b))
-            || (new_in_ear_data.iter().any(|&b| !b) && old_in_ear_data.iter().all(|&b| b));
-        if reset_user_played {
-            debug!("Transition detected, resetting user_played_the_media");
-            let mut state = self.state.lock().await;
-            state.user_played_the_media = false;
+            self.deactivate_a2dp_profile().await;
         }
 
         info!(
@@ -288,31 +247,22 @@ impl MediaController {
             old_in_ear_data, new_in_ear_data
         );
 
-        let mut old_sorted = old_in_ear_data.clone();
+        let mut old_sorted = old_in_ear_data;
         old_sorted.sort();
-        let mut new_sorted = new_in_ear_data.clone();
+        let mut new_sorted = new_in_ear_data;
         new_sorted.sort();
         if new_sorted != old_sorted {
             debug!("Ear data changed, checking resume/pause logic");
             if in_ear {
                 debug!("Resuming media as buds are in ear");
                 self.resume().await;
-                self.state.lock().await.i_paused_the_media = false;
             } else if !old_all_out {
                 debug!("Pausing media as buds are not fully in ear");
                 self.pause().await;
-                self.state.lock().await.i_paused_the_media = true;
             } else {
                 debug!("Playing media");
                 self.resume().await;
-                self.state.lock().await.i_paused_the_media = false;
             }
-        }
-
-        {
-            let mut state = self.state.lock().await;
-            state.old_in_ear_data = new_in_ear_data;
-            debug!("Updated old_in_ear_data to {:?}", state.old_in_ear_data);
         }
     }
 
@@ -407,48 +357,46 @@ impl MediaController {
         }
     }
 
+    fn pause_playing_services_sync() -> Vec<String> {
+        let conn = match Connection::new_session() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let mut paused_services = Vec::new();
+
+        for service in Self::list_mpris_services(&conn) {
+            debug!("Checking playback status for service: {}", service);
+            let proxy =
+                conn.with_proxy(&service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
+
+            if let Ok(playback_status) =
+                proxy.get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
+                && playback_status == "Playing"
+            {
+                if proxy
+                    .method_call::<(), _, &str, &str>("org.mpris.MediaPlayer2.Player", "Pause", ())
+                    .is_ok()
+                {
+                    info!("Paused playback for: {}", service);
+                    paused_services.push(service);
+                } else {
+                    error!("Failed to pause {}", service);
+                }
+            }
+        }
+
+        paused_services
+    }
+
     async fn pause(&self) {
         debug!("Pausing playback");
 
-        let paused_services = tokio::task::spawn_blocking(|| {
-            let conn = match Connection::new_session() {
-                Ok(c) => c,
-                Err(_) => return vec![],
-            };
-            let mut paused_services = Vec::new();
-
-            for service in Self::list_mpris_services(&conn) {
-                debug!("Checking playback status for service: {}", service);
-                let proxy =
-                    conn.with_proxy(&service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
-
-                if let Ok(playback_status) =
-                    proxy.get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
-                    && playback_status == "Playing"
-                {
-                    if proxy
-                        .method_call::<(), _, &str, &str>(
-                            "org.mpris.MediaPlayer2.Player",
-                            "Pause",
-                            (),
-                        )
-                        .is_ok()
-                    {
-                        info!("Paused playback for: {}", service);
-                        paused_services.push(service);
-                    } else {
-                        error!("Failed to pause {}", service);
-                    }
-                }
-            }
-
-            paused_services
-        })
-        .await
-        .unwrap_or_else(|e| {
-            error!("Failed to join pause media task: {e}");
-            Vec::new()
-        });
+        let paused_services = tokio::task::spawn_blocking(Self::pause_playing_services_sync)
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to join pause media task: {e}");
+                Vec::new()
+            });
 
         if !paused_services.is_empty() {
             info!("Paused {} media player(s) via DBus", paused_services.len());
@@ -463,42 +411,13 @@ impl MediaController {
     pub async fn pause_all_media(&self) {
         debug!("Pausing all media (without tracking for resume)");
 
-        let paused_count = tokio::task::spawn_blocking(|| {
-            let conn = match Connection::new_session() {
-                Ok(c) => c,
-                Err(_) => return 0,
-            };
-            let mut paused_count = 0;
-
-            for service in Self::list_mpris_services(&conn) {
-                let proxy =
-                    conn.with_proxy(&service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
-                if let Ok(playback_status) =
-                    proxy.get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
-                    && playback_status == "Playing"
-                {
-                    if proxy
-                        .method_call::<(), _, &str, &str>(
-                            "org.mpris.MediaPlayer2.Player",
-                            "Pause",
-                            (),
-                        )
-                        .is_ok()
-                    {
-                        info!("Paused playback for: {}", service);
-                        paused_count += 1;
-                    } else {
-                        error!("Failed to pause {}", service);
-                    }
-                }
-            }
-            paused_count
-        })
-        .await
-        .unwrap_or_else(|e| {
-            error!("Failed to join pause-all media task: {e}");
-            0
-        });
+        let paused_count = tokio::task::spawn_blocking(Self::pause_playing_services_sync)
+            .await
+            .map(|services| services.len())
+            .unwrap_or_else(|e| {
+                error!("Failed to join pause-all media task: {e}");
+                0
+            });
 
         if paused_count > 0 {
             info!(

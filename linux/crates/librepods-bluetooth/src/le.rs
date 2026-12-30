@@ -7,7 +7,7 @@ use futures::StreamExt;
 use hex;
 use librepods_core::crypto::ah;
 use librepods_core::models::{DeviceInformation, DeviceType};
-use librepods_core::protocol_types::{BatteryStatus, LeBatteryUpdate};
+use librepods_core::protocol_types::{BatteryStatus, LeBatteryUpdate, parse_mac_reversed};
 use librepods_core::settings::{load_devices_map, load_preferences_map};
 use log::{debug, info};
 use std::collections::{HashMap, HashSet};
@@ -22,21 +22,9 @@ fn decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [u8; 16] {
 }
 
 fn verify_rpa(addr: &str, irk: &[u8; 16]) -> bool {
-    let mut rpa = [0u8; 6];
-    let mut count = 0usize;
-    for part in addr.split(':') {
-        if count >= 6 {
-            return false;
-        }
-        let Ok(byte) = u8::from_str_radix(part, 16) else {
-            return false;
-        };
-        rpa[5 - count] = byte;
-        count += 1;
-    }
-    if count != 6 {
+    let Some(rpa) = parse_mac_reversed(addr) else {
         return false;
-    }
+    };
     let prand: [u8; 3] = [rpa[3], rpa[4], rpa[5]];
     let hash: [u8; 3] = [rpa[0], rpa[1], rpa[2]];
     let computed_hash = ah(irk, &prand);

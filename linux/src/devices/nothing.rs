@@ -2,7 +2,6 @@ use bluer::Address;
 use librepods_bluetooth::att::{ATTHandles, ATTManager};
 use librepods_core::models::{DeviceData, DeviceInformation, DeviceType, NothingInformation};
 use librepods_core::settings::{load_devices_map, save_devices_map};
-use librepods_ui::messages::BluetoothUIMessage;
 use log::{debug, info};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -11,7 +10,7 @@ use tokio::time::sleep;
 
 pub struct NothingDevice {
     pub att_manager: ATTManager,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "retained for device metadata inspection")]
     pub information: NothingInformation,
     tasks: JoinSet<()>,
 }
@@ -23,10 +22,7 @@ impl Drop for NothingDevice {
 }
 
 impl NothingDevice {
-    pub async fn new(
-        mac_address: Address,
-        _ui_tx: mpsc::UnboundedSender<BluetoothUIMessage>,
-    ) -> bluer::Result<Self> {
+    pub async fn new(mac_address: Address) -> bluer::Result<Self> {
         let mut att_manager = ATTManager::new();
         att_manager.connect(mac_address).await?;
 
@@ -76,7 +72,6 @@ impl NothingDevice {
             )
             .await?;
 
-        // let ui_tx_clone = ui_tx.clone();
         let mut information_l = information.clone();
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {

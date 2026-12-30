@@ -15,10 +15,10 @@ use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep};
 
 pub struct AirPodsDevice {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "retained for device identity inspection")]
     pub mac_address: Address,
     pub aacp_manager: AACPManager,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "kept alive for AirPods media lifecycle")]
     pub media_controller: MediaController,
     tasks: JoinSet<()>,
 }

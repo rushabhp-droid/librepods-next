@@ -24,9 +24,13 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install dependencies
         run: |
@@ -84,36 +88,97 @@ jobs:
           cp target/release/librepods dist/librepods
           mv dist/LibrePods-x86_64.AppImage dist/librepods-x86_64.AppImage
 
+      - name: Detect release
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          should_release="false"
+          version=""
+
+          if [[ "$REF" == refs/tags/linux-v* ]]; then
+            version="${REF_NAME#linux-v}"
+            if [[ -n "$version" ]]; then
+              should_release="true"
+            fi
+          elif [[ "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" ]]; then
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' linux/Cargo.toml | head -n1)"
+            if [[ -n "$version" ]]; then
+              version_bumped="false"
+              if [[ -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                old_version="$(git show "${BEFORE}:linux/Cargo.toml" 2>/dev/null | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n1 || true)"
+                if [[ -n "$old_version" && "$old_version" != "$version" ]]; then
+                  version_bumped="true"
+                fi
+              fi
+
+              subject="$(git log -1 --pretty=%s)"
+              commit_triggers_release="false"
+              re_release='^(release|chore\(release\)):'
+              re_breaking='^[a-z]+(\([^)]+\))?!:'
+              if [[ "$subject" =~ $re_release || "$subject" =~ $re_breaking ]]; then
+                commit_triggers_release="true"
+              fi
+
+              if [[ "$version_bumped" == "true" || "$commit_triggers_release" == "true" ]]; then
+                existing_tag="$(git ls-remote --tags origin "refs/tags/linux-v${version}")"
+                if [[ -z "$existing_tag" ]]; then
+                  should_release="true"
+                else
+                  echo "Tag linux-v${version} already exists on origin; skipping release."
+                fi
+              fi
+            fi
+          fi
+
+          echo "should_release=${should_release}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Release detection: should_release=${should_release} version=${version}"
+
       - name: Upload AppImage artifact
-        if: "!startsWith(github.ref, 'refs/tags/linux-v')"
+        if: steps.release.outputs.should_release != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: librepods-x86_64.AppImage
           path: linux/dist/librepods-x86_64.AppImage
 
       - name: Upload binary artifact
-        if: "!startsWith(github.ref, 'refs/tags/linux-v')"
+        if: steps.release.outputs.should_release != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: librepods
           path: linux/dist/librepods
 
       - name: Create tarball for Flatpak
-        if: startsWith(github.ref, 'refs/tags/linux-v')
+        if: steps.release.outputs.should_release == 'true'
         working-directory: linux
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: just tarball "${VERSION}"
+
+      - name: Tag release commit on main
+        if: steps.release.outputs.should_release == 'true' && github.ref == 'refs/heads/main'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#linux-v}"
-          just tarball "${VERSION}"
-          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-          echo "TAR_PATH=linux/dist/librepods-v${VERSION}-source.tar.gz" >> "$GITHUB_ENV"
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tag="linux-v${VERSION}"
+          git tag -a "$tag" -m "LibrePods Linux ${VERSION}"
+          git push origin "$tag"
 
       - name: Create GitHub Release (AppImage + binary + source)
-        if: startsWith(github.ref, 'refs/tags/linux-v')
+        if: steps.release.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: linux-v${{ steps.release.outputs.version }}
           files: |
-            linux/dist/librepods-v${{ env.VERSION }}-source.tar.gz
+            linux/dist/librepods-v${{ steps.release.outputs.version }}-source.tar.gz
             linux/dist/librepods-x86_64.AppImage
             linux/dist/librepods
           generate_release_notes: true

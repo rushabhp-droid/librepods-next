@@ -134,7 +134,11 @@ cargo test --workspace --manifest-path linux/Cargo.toml
 - Cached devices: `$XDG_DATA_HOME/librepods/devices.json`
 - Launch at Login entry: `$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop` (uses `$APPIMAGE` when running from an AppImage)
 
-## Packaging
+## Packaging & Releases
+
+GitHub Releases are published automatically by [`.github/workflows/ci-linux.yml`](../.github/workflows/ci-linux.yml) (binary, AppImage, and vendored source tarball) on `linux-v*` tags and on pushes to `main` that bump the version in `linux/Cargo.toml` or use a release / breaking-change commit message when that tag does not exist yet.
+
+Current `0.3.0` highlights: native PipeWire-only audio backend (no PulseAudio dependency), TOML settings & preferences with automatic legacy JSON migration, trimmed dependencies and smaller release binary (`~5.45 MiB` stripped), and improved dark-theme pill/toggle contrast.
 
 ### Arch Linux (`PKGBUILD`)
 

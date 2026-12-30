@@ -2,7 +2,8 @@ use bluer::Adapter;
 use log::debug;
 use std::io::Error;
 
-const AIRPODS_SERVICE_UUID: uuid::Uuid =
+pub const AIRPODS_SERVICE_UUID_STR: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
+pub const AIRPODS_SERVICE_UUID: uuid::Uuid =
     uuid::Uuid::from_u128(0x74ec2172_0bad_4d01_8f77_997b2be0722a);
 
 pub async fn find_connected_airpods(adapter: &Adapter) -> bluer::Result<bluer::Device> {

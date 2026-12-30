@@ -1,4 +1,4 @@
-use ab_glyph::{Font, ScaleFont};
+use ab_glyph::ScaleFont;
 use ksni::{Icon, ToolTip};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -307,6 +307,13 @@ impl ksni::Tray for MyTray {
     }
 }
 
+fn measure_text_width(font: &impl ab_glyph::Font, scale: ab_glyph::PxScale, text: &str) -> f32 {
+    let scaled = font.as_scaled(scale);
+    text.chars()
+        .map(|c| scaled.h_advance(font.glyph_id(c)))
+        .sum()
+}
+
 fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
     use ab_glyph::{FontRef, PxScale};
     use image::{ImageBuffer, Rgba};
@@ -392,11 +399,7 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
             let symbol = "⚡";
             let scale = PxScale::from(40.0);
             let color = Rgba([53u8, 132u8, 228u8, 255u8]); // Adwaita Blue #3584e4
-            let scaled_font = font.as_scaled(scale);
-            let symbol_width: f32 = symbol
-                .chars()
-                .map(|c| scaled_font.h_advance(font.glyph_id(c)))
-                .sum();
+            let symbol_width = measure_text_width(font, scale, symbol);
             let x = ((width as f32 - symbol_width) / 2.0).max(0.0).round() as i32;
             let y = ((height as f32 - scale.y) / 2.0).max(0.0).round() as i32;
             draw_text_mut(&mut img, color, x, y, scale, font, symbol);
@@ -405,11 +408,7 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
         const BASE_TEXT_SCALE: f32 = 46.0;
         const HORIZONTAL_PADDING: f32 = 10.0;
         let base_scale = PxScale::from(BASE_TEXT_SCALE);
-        let base_scaled = font.as_scaled(base_scale);
-        let raw_width: f32 = text
-            .chars()
-            .map(|c| base_scaled.h_advance(font.glyph_id(c)))
-            .sum();
+        let raw_width = measure_text_width(font, base_scale, text);
         let scale = PxScale::from(fitted_text_scale(
             raw_width,
             BASE_TEXT_SCALE,
@@ -423,11 +422,7 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
             Rgba([255u8, 255u8, 255u8, 255u8])
         };
 
-        let scaled_font = font.as_scaled(scale);
-        let text_width: f32 = text
-            .chars()
-            .map(|c| scaled_font.h_advance(font.glyph_id(c)))
-            .sum();
+        let text_width = measure_text_width(font, scale, text);
         let x = ((width as f32 - text_width) / 2.0).max(0.0).round() as i32;
         let y = ((height as f32 - scale.y) / 2.0).max(0.0).round() as i32;
 
@@ -532,19 +527,11 @@ mod tests {
 
         let font_data = include_bytes!("../../../assets/font/DejaVuSans.ttf");
         let font = FontRef::try_from_slice(font_data).expect("embedded font parses");
-        let base = font.as_scaled(PxScale::from(46.0));
-        let raw_100: f32 = "100"
-            .chars()
-            .map(|c| base.h_advance(font.glyph_id(c)))
-            .sum();
+        let raw_100 = measure_text_width(&font, PxScale::from(46.0), "100");
         assert!(raw_100 > 64.0);
 
         let fit_scale = fitted_text_scale(raw_100, 46.0, 64.0, 10.0);
-        let fitted = font.as_scaled(PxScale::from(fit_scale));
-        let fitted_100: f32 = "100"
-            .chars()
-            .map(|c| fitted.h_advance(font.glyph_id(c)))
-            .sum();
+        let fitted_100 = measure_text_width(&font, PxScale::from(fit_scale), "100");
         assert!(fitted_100 <= 54.5, "fitted width was {}", fitted_100);
     }
 }

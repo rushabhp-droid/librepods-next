@@ -78,6 +78,31 @@ impl UiState {
         }
     }
 
+    fn teardown_device_views(
+        &mut self,
+        mac: &str,
+    ) -> (
+        Option<Rc<AirPodsView>>,
+        Option<Rc<NothingView>>,
+        Option<ActivePage>,
+    ) {
+        self.cancel_debounce_timers(mac);
+        self.device_states.remove(mac);
+        let ap_view = self.airpods_views.remove(mac);
+        let n_view = self.nothing_views.remove(mac);
+        let next = if matches!(&self.active_page, ActivePage::Device(m) if m == mac) {
+            self.connected_devices
+                .iter()
+                .find(|m| m.as_str() != mac)
+                .cloned()
+                .map(ActivePage::Device)
+                .or(Some(ActivePage::None))
+        } else {
+            None
+        };
+        (ap_view, n_view, next)
+    }
+
     fn spawn_airpods_cmd(
         managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
         tokio_handle: tokio::runtime::Handle,
@@ -502,25 +527,13 @@ impl UiState {
     fn remove_device(rc_self: &Rc<RefCell<Self>>, mac: &str) {
         let (removed_name, devices_snapshot, stack, ap_view, n_view, next_page, overlay) = {
             let mut st = rc_self.borrow_mut();
-            st.cancel_debounce_timers(mac);
             let name = st
                 .devices_list
                 .remove(mac)
                 .map(|d| d.name)
                 .unwrap_or_else(|| mac.to_string());
             let devices_snapshot = st.devices_list.clone();
-            st.device_states.remove(mac);
-            let ap_view = st.airpods_views.remove(mac);
-            let n_view = st.nothing_views.remove(mac);
-            let next = if matches!(&st.active_page, ActivePage::Device(m) if m == mac) {
-                st.connected_devices
-                    .first()
-                    .cloned()
-                    .map(ActivePage::Device)
-                    .or(Some(ActivePage::None))
-            } else {
-                None
-            };
+            let (ap_view, n_view, next) = st.teardown_device_views(mac);
             (
                 name,
                 devices_snapshot,
@@ -707,24 +720,12 @@ impl UiState {
                 debug!("Device disconnected: {}", mac);
                 let (stack, ap_view, n_view, next_page, no_airpods_left, tray_handle, tokio_h) = {
                     let mut st = rc_self.borrow_mut();
-                    st.cancel_debounce_timers(&mac);
                     st.connected_devices.retain(|d| d != &mac);
-                    st.device_states.remove(&mac);
-                    let ap_view = st.airpods_views.remove(&mac);
-                    let n_view = st.nothing_views.remove(&mac);
+                    let (ap_view, n_view, next) = st.teardown_device_views(&mac);
                     let has_airpods = st
                         .connected_devices
                         .iter()
                         .any(|m| matches!(st.device_states.get(m), Some(DeviceState::AirPods(_))));
-                    let next = if matches!(&st.active_page, ActivePage::Device(m) if m == &mac) {
-                        st.connected_devices
-                            .first()
-                            .cloned()
-                            .map(ActivePage::Device)
-                            .or(Some(ActivePage::None))
-                    } else {
-                        None
-                    };
                     (
                         st.content_stack.clone(),
                         ap_view,
@@ -782,12 +783,6 @@ impl UiState {
                 if let (Some(view), Some(next_state)) = (view_opt, next_state) {
                     view.apply_state(&next_state);
                 }
-            }
-            BluetoothUIMessage::ATTNotification(mac, handle, value) => {
-                debug!(
-                    "ATT Notification for {}: handle=0x{:04X}, value={:?}",
-                    mac, handle, value
-                );
             }
         }
     }

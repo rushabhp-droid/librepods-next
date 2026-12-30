@@ -1,19 +1,16 @@
-use bluer::l2cap::{SeqPacket, Socket, SocketAddr};
-use bluer::{Address, AddressType, Error, Result};
+use bluer::l2cap::SeqPacket;
+use bluer::{Address, Error, Result};
 use hex;
 use log::{debug, error, info};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::{Duration, Instant, sleep};
+use tokio::time::Duration;
 
 const PSM_ATT: u16 = 0x001F;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 const OPCODE_ERROR_RESPONSE: u8 = 0x01;
-#[allow(dead_code)]
 const OPCODE_READ_REQUEST: u8 = 0x0A;
 const OPCODE_READ_RESPONSE: u8 = 0x0B;
 const OPCODE_WRITE_REQUEST: u8 = 0x12;
@@ -21,7 +18,6 @@ const OPCODE_WRITE_RESPONSE: u8 = 0x13;
 const OPCODE_HANDLE_VALUE_NTF: u8 = 0x1B;
 const RESPONSE_TIMEOUT: u64 = 5000;
 
-#[allow(dead_code)]
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ATTHandles {
@@ -32,7 +28,6 @@ pub enum ATTHandles {
     NothingEverythingRead = 0x8005, // for some reason, and not the same as the write handle
 }
 
-#[allow(dead_code)]
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ATTCCCDHandles {
@@ -101,51 +96,7 @@ impl ATTManager {
             "ATTManager connecting to {} on PSM {:#06X}...",
             addr, PSM_ATT
         );
-        let target_sa = SocketAddr::new(addr, AddressType::BrEdr, PSM_ATT);
-
-        let socket = Socket::new_seq_packet()?;
-        let seq_packet_result =
-            tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(target_sa)).await;
-        let seq_packet = match seq_packet_result {
-            Ok(Ok(s)) => Arc::new(s),
-            Ok(Err(e)) => {
-                error!("L2CAP connect failed: {}", e);
-                return Err(e.into());
-            }
-            Err(_) => {
-                error!("L2CAP connect timed out");
-                return Err(Error::from(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Connection timeout",
-                )));
-            }
-        };
-
-        // Wait for connection to be fully established
-        let start = Instant::now();
-        loop {
-            match seq_packet.peer_addr() {
-                Ok(peer) if peer.cid != 0 => break,
-                Ok(_) => {}
-                Err(e) => {
-                    if e.raw_os_error() == Some(107) {
-                        // ENOTCONN
-                        error!("Peer has disconnected during connection setup.");
-                        return Err(e.into());
-                    }
-                    error!("Error getting peer address: {}", e);
-                }
-            }
-            if start.elapsed() >= CONNECT_TIMEOUT {
-                error!("Timed out waiting for L2CAP connection to be fully established.");
-                return Err(Error::from(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Connection timeout",
-                )));
-            }
-            sleep(POLL_INTERVAL).await;
-        }
-
+        let seq_packet = crate::connect_seq_packet(addr, PSM_ATT).await?;
         info!("L2CAP connection established with {}", addr);
 
         let (tx, rx) = mpsc::channel(128);
@@ -177,13 +128,11 @@ impl ATTManager {
         state.listeners.entry(handle as u16).or_default().push(tx);
     }
 
-    #[allow(dead_code)]
     pub async fn enable_notifications(&self, handle: ATTHandles) -> Result<()> {
         let cccd = ATTCCCDHandles::try_from(handle)?;
         self.write_cccd(cccd, &[0x01, 0x00]).await
     }
 
-    #[allow(dead_code)]
     pub async fn read(&self, handle: ATTHandles) -> Result<Vec<u8>> {
         let lsb = (handle as u16 & 0xFF) as u8;
         let msb = ((handle as u16 >> 8) & 0xFF) as u8;
@@ -200,7 +149,6 @@ impl ATTManager {
         Ok(())
     }
 
-    #[allow(dead_code)]
     async fn write_cccd(&self, handle: ATTCCCDHandles, value: &[u8]) -> Result<()> {
         let lsb = (handle as u16 & 0xFF) as u8;
         let msb = ((handle as u16 >> 8) & 0xFF) as u8;

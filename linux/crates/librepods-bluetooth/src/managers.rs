@@ -23,7 +23,6 @@ impl DeviceManagers {
     }
 
     // keeping the att for airpods optional as it requires changes in system bluez config
-    #[allow(dead_code)]
     pub fn with_both(aacp: AACPManager, att: ATTManager) -> Self {
         Self {
             att: Some(Arc::new(att)),

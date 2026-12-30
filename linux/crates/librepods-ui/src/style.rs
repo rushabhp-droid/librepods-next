@@ -44,8 +44,8 @@ const APP_CSS: &str = r#"
 }
 
 .nav-rail-item.active .rail-pill {
-    background-color: alpha(@accent_bg_color, 0.22);
-    color: @accent_color;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 
 .nav-rail-item .rail-label {
@@ -68,6 +68,10 @@ const APP_CSS: &str = r#"
 
 .status-dot.connected {
     background-color: @accent_bg_color;
+}
+
+.nav-rail-item.active .status-dot.connected {
+    background-color: @accent_fg_color;
 }
 
 .hero-card {
@@ -107,8 +111,8 @@ const APP_CSS: &str = r#"
 }
 
 .status-pill {
-    background-color: alpha(@accent_bg_color, 0.18);
-    color: @accent_color;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     border-radius: 99px;
     padding: 3px 10px;
     font-size: 12px;
@@ -166,9 +170,9 @@ const APP_CSS: &str = r#"
 }
 
 .chip-toggle:checked {
-    background-color: alpha(@accent_bg_color, 0.18);
+    background-color: @accent_bg_color;
     border-color: @accent_bg_color;
-    color: @accent_color;
+    color: @accent_fg_color;
 }
 
 .percent-badge {

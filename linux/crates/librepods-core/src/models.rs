@@ -801,7 +801,6 @@ impl NothingAncMode {
         }
     }
 
-    #[allow(dead_code)]
     pub fn from_byte(value: u8) -> Self {
         match value {
             0x03 => Self::LowNoiseCancellation,

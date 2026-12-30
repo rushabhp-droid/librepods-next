@@ -1,7 +1,4 @@
-use bluer::{
-    Address, AddressType, Error, Result,
-    l2cap::{SeqPacket, Socket, SocketAddr},
-};
+use bluer::{Address, Error, Result, l2cap::SeqPacket};
 use librepods_core::models::{AirPodsInformation, DeviceData, DeviceInformation, DeviceType};
 pub use librepods_core::protocol_types::*;
 use librepods_core::settings::{load_devices_map, save_devices_map};
@@ -11,11 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::sleep;
 
 const PSM: u16 = 0x1001;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const HEADER_BYTES: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
 
 pub mod opcodes {
@@ -35,11 +30,8 @@ pub mod opcodes {
     pub const AUDIO_SOURCE: u8 = 0x0E;
     pub const SMART_ROUTING: u8 = 0x10;
     pub const SMART_ROUTING_RESP: u8 = 0x11;
-    #[allow(dead_code)]
     pub const SEND_CONNECTED_MAC: u8 = 0x14;
-    #[allow(dead_code)]
     pub const HEADTRACKING: u8 = 0x17;
-    #[allow(dead_code)]
     pub const TIPI_3: u8 = 0x0C;
     pub const MICROPHONE_STREAM: u8 = 0x58;
 }
@@ -102,62 +94,13 @@ impl AACPManager {
 
     pub async fn connect(&mut self, addr: Address) -> Result<()> {
         info!("AACPManager connecting to {} on PSM {:#06X}...", addr, PSM);
-        let target_sa = SocketAddr::new(addr, AddressType::BrEdr, PSM);
 
         {
             let mut state = self.state.lock().await;
             state.airpods_mac = Some(addr);
         }
 
-        let socket = match Socket::new_seq_packet() {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Failed to create L2CAP socket: {}", e);
-                return Err(e.into());
-            }
-        };
-
-        let seq_packet =
-            match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(target_sa)).await {
-                Ok(Ok(s)) => Arc::new(s),
-                Ok(Err(e)) => {
-                    error!("L2CAP connect failed: {}", e);
-                    return Err(e.into());
-                }
-                Err(_) => {
-                    error!("L2CAP connect timed out");
-                    return Err(Error::from(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "L2CAP connect timed out",
-                    )));
-                }
-            };
-
-        // Wait for connection to be fully established
-        let start = Instant::now();
-        loop {
-            match seq_packet.peer_addr() {
-                Ok(peer) if peer.cid != 0 => break,
-                Ok(_) => { /* still waiting */ }
-                Err(e) => {
-                    if e.raw_os_error() == Some(107) {
-                        // ENOTCONN
-                        error!("Peer has disconnected during connection setup.");
-                        return Err(e.into());
-                    }
-                    error!("Error getting peer address: {}", e);
-                }
-            }
-            if start.elapsed() >= CONNECT_TIMEOUT {
-                error!("Timed out waiting for L2CAP connection to be fully established.");
-                return Err(Error::from(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "L2CAP connection establishment timed out",
-                )));
-            }
-            sleep(POLL_INTERVAL).await;
-        }
-
+        let seq_packet = crate::connect_seq_packet(addr, PSM).await?;
         info!("L2CAP connection established with {}", addr);
 
         let (tx, rx) = mpsc::channel(128);
@@ -855,9 +798,9 @@ impl AACPManager {
         self_mac_address: &str,
         target_mac_address: &str,
     ) -> Result<()> {
-        let opcode = [opcodes::SMART_ROUTING, 0x00];
-        let mut buffer = Vec::with_capacity(112);
-        let target_mac_bytes = parse_mac_reversed(target_mac_address)?;
+        let mut buffer = Vec::with_capacity(114);
+        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
         buffer.extend_from_slice(&target_mac_bytes);
 
         buffer.extend_from_slice(&[0x68, 0x00]);
@@ -882,14 +825,13 @@ impl AACPManager {
         buffer.extend_from_slice(b"AudioCategory");
         buffer.extend_from_slice(&[0x30, 0x64]);
 
-        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
-        self.send_data_packet(&packet).await
+        self.send_data_packet(&buffer).await
     }
 
     pub async fn send_hijack_request(&self, target_mac_address: &str) -> Result<()> {
-        let opcode = [opcodes::SMART_ROUTING, 0x00];
-        let mut buffer = Vec::with_capacity(106);
-        let target_mac_bytes = parse_mac_reversed(target_mac_address)?;
+        let mut buffer = Vec::with_capacity(108);
+        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
         buffer.extend_from_slice(&target_mac_bytes);
         buffer.extend_from_slice(&[0x62, 0x00]);
         buffer.extend_from_slice(&[0x01, 0xE5]);
@@ -909,12 +851,11 @@ impl AACPManager {
         buffer.extend_from_slice(b"remotescore");
         buffer.push(0xA5);
 
-        while buffer.len() < 106 {
+        while buffer.len() < 108 {
             buffer.push(0x00);
         }
 
-        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
-        self.send_data_packet(&packet).await
+        self.send_data_packet(&buffer).await
     }
 
     pub async fn send_media_information(
@@ -923,9 +864,9 @@ impl AACPManager {
         target_mac_address: &str,
         streaming_state: bool,
     ) -> Result<()> {
-        let opcode = [opcodes::SMART_ROUTING, 0x00];
-        let mut buffer = Vec::with_capacity(138);
-        let target_mac_bytes = parse_mac_reversed(target_mac_address)?;
+        let mut buffer = Vec::with_capacity(140);
+        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
         buffer.extend_from_slice(&target_mac_bytes);
         buffer.extend_from_slice(&[0x82, 0x00]);
         buffer.extend_from_slice(&[0x01, 0xE5, 0x4A]);
@@ -948,17 +889,16 @@ impl AACPManager {
         buffer.extend_from_slice(b"AudioCategory");
         buffer.extend_from_slice(&[0x31, 0x2D, 0x01]);
 
-        while buffer.len() < 138 {
+        while buffer.len() < 140 {
             buffer.push(0x00);
         }
-        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
-        self.send_data_packet(&packet).await
+        self.send_data_packet(&buffer).await
     }
 
     pub async fn send_smart_routing_show_ui(&self, target_mac_address: &str) -> Result<()> {
-        let opcode = [opcodes::SMART_ROUTING, 0x00];
-        let mut buffer = Vec::with_capacity(134);
-        let target_mac_bytes = parse_mac_reversed(target_mac_address)?;
+        let mut buffer = Vec::with_capacity(136);
+        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
         buffer.extend_from_slice(&target_mac_bytes);
         buffer.extend_from_slice(&[0x7E, 0x00]);
         buffer.extend_from_slice(&[0x01, 0xE6, 0x5B]);
@@ -980,19 +920,17 @@ impl AACPManager {
         buffer.extend_from_slice(b"remotescore");
         buffer.push(0xA2);
 
-        while buffer.len() < 134 {
+        while buffer.len() < 136 {
             buffer.push(0x00);
         }
 
-        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
-        self.send_data_packet(&packet).await
+        self.send_data_packet(&buffer).await
     }
 
-    #[allow(dead_code)]
     pub async fn send_hijack_reversed(&self, target_mac_address: &str) -> Result<()> {
-        let opcode = [opcodes::SMART_ROUTING, 0x00];
-        let mut buffer = Vec::with_capacity(97);
-        let target_mac_bytes = parse_mac_reversed(target_mac_address)?;
+        let mut buffer = Vec::with_capacity(99);
+        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
         buffer.extend_from_slice(&target_mac_bytes);
         buffer.extend_from_slice(&[0x59, 0x00]);
         buffer.extend_from_slice(&[0x01, 0xE3]);
@@ -1007,12 +945,11 @@ impl AACPManager {
         buffer.push(0x53);
         buffer.extend_from_slice(b"ReverseBannerTapped");
 
-        while buffer.len() < 97 {
+        while buffer.len() < 99 {
             buffer.push(0x00);
         }
 
-        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
-        self.send_data_packet(&packet).await
+        self.send_data_packet(&buffer).await
     }
 
     pub async fn send_add_tipi_device(
@@ -1020,9 +957,9 @@ impl AACPManager {
         self_mac_address: &str,
         target_mac_address: &str,
     ) -> Result<()> {
-        let opcode = [opcodes::SMART_ROUTING, 0x00];
-        let mut buffer = Vec::with_capacity(86);
-        let target_mac_bytes = parse_mac_reversed(target_mac_address)?;
+        let mut buffer = Vec::with_capacity(88);
+        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
         buffer.extend_from_slice(&target_mac_bytes);
         buffer.extend_from_slice(&[0x4E, 0x00]);
         buffer.extend_from_slice(&[0x01, 0xE5]);
@@ -1042,8 +979,7 @@ impl AACPManager {
         buffer.extend_from_slice(b"nearbyAudioScore");
         buffer.push(0x0E);
 
-        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
-        self.send_data_packet(&packet).await
+        self.send_data_packet(&buffer).await
     }
 
     pub async fn send_some_packet(&self) -> Result<()> {
@@ -1072,24 +1008,13 @@ async fn save_device_entry_async(mac_str: String, data: DeviceData) {
     }
 }
 
-fn parse_mac_reversed(mac: &str) -> Result<[u8; 6]> {
-    let parts: Vec<&str> = mac.split(':').collect();
-    if parts.len() != 6 {
-        return Err(Error::from(std::io::Error::new(
+fn parse_mac_reversed_result(mac: &str) -> Result<[u8; 6]> {
+    parse_mac_reversed(mac).ok_or_else(|| {
+        Error::from(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Invalid MAC address: {}", mac),
-        )));
-    }
-    let mut out = [0u8; 6];
-    for (i, part) in parts.iter().rev().enumerate() {
-        out[i] = u8::from_str_radix(part, 16).map_err(|e| {
-            Error::from(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Invalid MAC byte '{}': {}", part, e),
-            ))
-        })?;
-    }
-    Ok(out)
+        ))
+    })
 }
 
 fn merge_airpods_information(
@@ -1445,9 +1370,9 @@ mod tests {
         let manager = AACPManager::new();
         let long_name = "a".repeat(256);
         assert!(manager.send_rename_packet(&long_name).await.is_err());
-        assert!(parse_mac_reversed("not-a-mac").is_err());
+        assert!(parse_mac_reversed_result("not-a-mac").is_err());
         assert_eq!(
-            parse_mac_reversed("D0:57:7E:D8:01:84").unwrap(),
+            parse_mac_reversed_result("D0:57:7E:D8:01:84").unwrap(),
             [0x84, 0x01, 0xD8, 0x7E, 0x57, 0xD0]
         );
     }
