@@ -130,15 +130,17 @@ bump-version version:
     for crate_toml in crates/*/Cargo.toml; do
         sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${ver}\"/" "${crate_toml}"
     done
-    sed -i -E "s|^pkgver=.*|pkgver=${ver}.r0.g0000000|" arch/PKGBUILD
+    sed -i -E "s|^pkgver=.*|pkgver=${ver}.r0.g0000000|" arch/librepods-git/PKGBUILD
+    sed -i -E "s|^pkgver=.*|pkgver=${ver}|" arch/librepods-bin/PKGBUILD
     sed -i -E "s|releases/download/linux-v[^/]+/librepods-v.*-source\.tar\.gz|releases/download/linux-v${ver}/librepods-v${ver}-source.tar.gz|" flatpak/{{APP_ID}}.yaml
 
     echo "Updated version to ${ver} in:"
     echo "  - linux/Cargo.toml"
     echo "  - linux/crates/*/Cargo.toml"
-    echo "  - linux/arch/PKGBUILD"
+    echo "  - linux/arch/librepods-git/PKGBUILD"
+    echo "  - linux/arch/librepods-bin/PKGBUILD"
     echo "  - linux/flatpak/{{APP_ID}}.yaml"
-    echo "Next steps: refresh Cargo.lock (cargo check), publish tag linux-v${ver}, and update sha256 in linux/flatpak/{{APP_ID}}.yaml."
+    echo "Next steps: refresh Cargo.lock (cargo check), publish tag linux-v${ver}, and update sha256 in linux/flatpak/{{APP_ID}}.yaml and linux/arch/librepods-bin/PKGBUILD (updpkgsums)."
 
 clean:
     cargo clean

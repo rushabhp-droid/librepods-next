@@ -1,0 +1,56 @@
+# Maintainer: LibrePods contributors
+pkgname=librepods-bin
+_pkgname=librepods
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Unlock Apple AirPods features on Linux (Rust + GTK4/libadwaita, prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/rushabhp-droid/librepods-next'
+license=('AGPL-3.0-only')
+depends=(
+  'bluez'
+  'dbus'
+  'gcc-libs'
+  'glibc'
+  'gtk4'
+  'libadwaita'
+  'libfdk-aac'
+  'pipewire'
+  'wireplumber'
+)
+optdepends=(
+  'bluez-utils: Bluetooth configuration and debugging tools'
+)
+provides=("${_pkgname}")
+conflicts=("${_pkgname}" 'librepods-git')
+_release_url="${url}/releases/download/linux-v${pkgver}"
+_raw_url="${url}/raw/linux-v${pkgver}"
+_app_id='me.rushabhp.librepods'
+source=(
+  "${_pkgname}-${pkgver}::${_release_url}/${_pkgname}"
+  "${_pkgname}-${pkgver}.png::${_raw_url}/linux/assets/icon.png"
+  "${_pkgname}-${pkgver}.desktop::${_raw_url}/linux/assets/${_app_id}.desktop"
+  "${_pkgname}-${pkgver}.metainfo.xml::${_raw_url}/linux/flatpak/${_app_id}.metainfo.xml"
+  "${_pkgname}-${pkgver}-LICENSE::${_raw_url}/LICENSE"
+)
+# Update with `updpkgsums` after the linux-v<pkgver> GitHub Release is published.
+sha256sums=(
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+)
+
+package() {
+  install -Dm755 "${srcdir}/${_pkgname}-${pkgver}" \
+    "${pkgdir}/usr/bin/${_pkgname}"
+  install -Dm644 "${srcdir}/${_pkgname}-${pkgver}.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/${_app_id}.png"
+  install -Dm644 "${srcdir}/${_pkgname}-${pkgver}.desktop" \
+    "${pkgdir}/usr/share/applications/${_app_id}.desktop"
+  install -Dm644 "${srcdir}/${_pkgname}-${pkgver}.metainfo.xml" \
+    "${pkgdir}/usr/share/metainfo/${_app_id}.metainfo.xml"
+  install -Dm644 "${srcdir}/${_pkgname}-${pkgver}-LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

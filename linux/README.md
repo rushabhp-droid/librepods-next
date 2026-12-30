@@ -142,15 +142,21 @@ Current `0.3.0` highlights: native PipeWire-only audio backend (no PulseAudio de
 
 ### Arch Linux (`PKGBUILD`)
 
-A ready-to-use `PKGBUILD` is provided at [`arch/PKGBUILD`](arch/PKGBUILD):
+Separate `PKGBUILD`s are provided under [`arch/`](arch/):
 
-```bash
-cd linux/arch
-makepkg -si
-```
+- **Prebuilt release binary (`librepods-bin`, `x86_64`):** [`arch/librepods-bin/PKGBUILD`](arch/librepods-bin/PKGBUILD) downloads the GitHub Release binary and matching desktop metadata.
+  ```bash
+  cd linux/arch/librepods-bin
+  makepkg -si
+  ```
+- **Build from source (`librepods-git`):** [`arch/librepods-git/PKGBUILD`](arch/librepods-git/PKGBUILD) tracks the `main` branch on upstream GitHub.
+  ```bash
+  cd linux/arch/librepods-git
+  makepkg -si
+  ```
 
 > [!NOTE]
-> The `PKGBUILD` tracks the `main` branch on upstream GitHub. Edit `source=` if building from a fork or specific release tag.
+> For `librepods-bin`, run `updpkgsums` after the `linux-v<ver>` GitHub Release is published to replace the `SKIP` checksums. For `librepods-git`, edit `source=` if building from a fork or specific release tag.
 
 ### Flatpak
 

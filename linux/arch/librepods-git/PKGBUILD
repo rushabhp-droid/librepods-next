@@ -27,7 +27,7 @@ optdepends=(
   'bluez-utils: Bluetooth configuration and debugging tools'
 )
 provides=("${_pkgname}")
-conflicts=("${_pkgname}")
+conflicts=("${_pkgname}" 'librepods-bin')
 # Point source to your fork or a release tag if packaging a specific revision.
 source=("${_pkgname}::git+${url}.git#branch=main")
 sha256sums=('SKIP')

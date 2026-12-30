@@ -25,7 +25,7 @@ Guidance for AI coding agents working in this repository.
 | `linux/imgs/` | Screenshots used in `linux/README.md` |
 | `linux/Justfile` | AppImage packaging, version bumping, and vendored source tarball creation |
 | `linux/flatpak/` | Flatpak manifest and metainfo |
-| `linux/arch/PKGBUILD` | Arch Linux package build script (`librepods-git`) |
+| `linux/arch/librepods-git/PKGBUILD`, `linux/arch/librepods-bin/PKGBUILD` | Arch Linux package build scripts (`librepods-git` from `main`, `librepods-bin` from GitHub Release) |
 | `linux/README.md` | Linux (Rust + GTK4/`libadwaita`) setup, Nix/Flatpak/Arch/AppImage packaging, and troubleshooting guide |
 | `flake.nix`, `default.nix`, `shell.nix`, `nix/` | Nix flake (wraps `bluez`, `pipewire`, & `wireplumber` in `PATH`), overlay, NixOS module (`services.librepods`), Home Manager module (`programs.librepods`), and dev shell |
 | `.github/workflows/ci-linux.yml` | CI & automated GitHub Release workflow (watches `linux/**`, `nix/**`, `flake.nix`; publishes releases on `linux-v*` tags and on `main` pushes with a `linux/Cargo.toml` version bump or release/breaking-change commit when the tag does not exist yet) |
