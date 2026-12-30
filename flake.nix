@@ -47,6 +47,11 @@
             wayland
           ];
 
+          runtimeBins = with pkgs; [
+            bluez
+            pulseaudio
+          ];
+
           nativeBuildInputs = with pkgs; [
             gobject-introspection
             pkg-config
@@ -79,6 +84,12 @@
               inherit cargoArtifacts;
               doCheck = true;
 
+              preFixup = ''
+                gappsWrapperArgs+=(
+                  --prefix PATH : "${lib.makeBinPath runtimeBins}"
+                )
+              '';
+
               postInstall = ''
                 install -Dm644 assets/icon.png \
                   "$out/share/icons/hicolor/256x256/apps/me.rushabhp.librepods.png"
@@ -92,7 +103,12 @@
                 description = "AirPods liberated from Apple's ecosystem";
                 homepage = "https://github.com/rushabhp-droid/librepods-next";
                 license = pkgs.lib.licenses.agpl3Only;
-                maintainers = [ "rushabhp" ];
+                maintainers = [
+                  {
+                    name = "rushabhp";
+                    github = "rushabhp-droid";
+                  }
+                ];
                 platforms = pkgs.lib.platforms.linux;
                 mainProgram = "librepods";
               };
@@ -111,7 +127,10 @@
             );
           };
 
-          packages.default = librepods;
+          packages = {
+            default = librepods;
+            inherit librepods;
+          };
           apps.default = {
             type = "app";
             program = lib.getExe librepods;
@@ -137,5 +156,21 @@
             programs.nixfmt.package = pkgs.nixfmt-rfc-style;
           };
         };
+
+      flake = {
+        overlays.default = final: _prev: {
+          librepods = self.packages.${final.stdenv.hostPlatform.system}.default;
+        };
+
+        nixosModules = rec {
+          librepods = import ./nix/nixos-module.nix { inherit self; };
+          default = librepods;
+        };
+
+        homeManagerModules = rec {
+          librepods = import ./nix/hm-module.nix { inherit self; };
+          default = librepods;
+        };
+      };
     };
 }

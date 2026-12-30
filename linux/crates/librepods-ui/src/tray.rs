@@ -325,12 +325,12 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
                     let angle_from_top = (dy.atan2(dx) + half_pi).rem_euclid(two_pi);
                     let color = if angle_from_top <= cutoff {
                         if percentage <= 0.2 && !charging {
-                            Rgba([243u8, 139u8, 168u8, 255u8]) // Mocha Red #f38ba8
+                            Rgba([224u8, 27u8, 36u8, 255u8]) // Adwaita Red #e01b24
                         } else {
-                            Rgba([137u8, 180u8, 250u8, 255u8]) // Mocha Blue #89b4fa
+                            Rgba([53u8, 132u8, 228u8, 255u8]) // Adwaita Blue #3584e4
                         }
                     } else {
-                        Rgba([108u8, 112u8, 134u8, 180u8]) // Mocha Overlay 0 #6c7086
+                        Rgba([154u8, 153u8, 150u8, 180u8]) // Neutral track
                     };
                     img.put_pixel(x, y, color);
                 }
@@ -339,7 +339,7 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
         if charging {
             let symbol = "⚡";
             let scale = PxScale::from(40.0);
-            let color = Rgba([137u8, 180u8, 250u8, 255u8]); // Mocha Blue #89b4fa
+            let color = Rgba([53u8, 132u8, 228u8, 255u8]); // Adwaita Blue #3584e4
             let scaled_font = font.as_scaled(scale);
             let symbol_width: f32 = symbol
                 .chars()
@@ -352,9 +352,9 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
     } else {
         let scale = PxScale::from(46.0);
         let color = if charging {
-            Rgba([137u8, 180u8, 250u8, 255u8]) // Mocha Blue #89b4fa
+            Rgba([53u8, 132u8, 228u8, 255u8]) // Adwaita Blue #3584e4
         } else {
-            Rgba([205u8, 214u8, 244u8, 255u8]) // Mocha Text #cdd6f4
+            Rgba([255u8, 255u8, 255u8, 255u8])
         };
 
         let scaled_font = font.as_scaled(scale);

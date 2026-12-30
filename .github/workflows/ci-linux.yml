@@ -8,6 +8,7 @@ on:
       - 'linux-v*'
     paths:
       - 'linux/**'
+      - 'nix/**'
       - 'flake.nix'
       - '.github/workflows/ci-linux.yml'
   pull_request:
@@ -15,6 +16,7 @@ on:
       - main
     paths:
       - 'linux/**'
+      - 'nix/**'
       - 'flake.nix'
       - '.github/workflows/ci-linux.yml'
   workflow_dispatch:

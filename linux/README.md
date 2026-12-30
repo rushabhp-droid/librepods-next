@@ -2,6 +2,40 @@
 
 Native Linux desktop application for controlling Apple AirPods (and experimental Nothing earbuds support) over Bluetooth using BlueZ, L2CAP/AACP, PulseAudio/MPRIS, and a system tray indicator.
 
+## Screenshots
+
+### AirPods Controls (Audio)
+
+| Dark (`libadwaita`) | Light (`libadwaita`) |
+| :---: | :---: |
+| ![AirPods Audio Dark](imgs/airpods-audio-dark.png) | ![AirPods Audio Light](imgs/airpods-audio-light.png) |
+
+### More Device Tabs
+
+| Controls | Calls |
+| :---: | :---: |
+| ![Controls](imgs/airpods-controls-dark.png) | ![Calls](imgs/airpods-calls-dark.png) |
+
+| Accessibility | Device Info |
+| :---: | :---: |
+| ![Accessibility](imgs/airpods-accessibility-dark.png) | ![Device Info](imgs/airpods-info-dark.png) |
+
+### Settings
+
+| Dark (`libadwaita`) | Light (`libadwaita`) |
+| :---: | :---: |
+| ![Settings Dark](imgs/settings-dark.png) | ![Settings Light](imgs/settings-light.png) |
+
+### Other Views
+
+| Add Device | Disconnected |
+| :---: | :---: |
+| ![Add Device](imgs/add-device-dark.png) | ![Disconnected](imgs/disconnected-dark.png) |
+
+| Empty State (Dark) | Empty State (Light) |
+| :---: | :---: |
+| ![LibrePods Dark](imgs/main-dark.png) | ![LibrePods Light](imgs/main-light.png) |
+
 ## Features
 
 - **Battery Monitoring:** Live left, right, and charging case battery levels in both the main window and the system tray icon (ring gauge or percentage text mode).
@@ -10,7 +44,7 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 - **Audio & Calls:** Conversational Awareness, Personalized Volume, Volume Swipe, Mic Mode, Call Management, Ear Detection, Automatic Connection, Sleep Detection, In-Case Tone, and Hearing Aid toggles (hardware/model dependent).
 - **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS/PulseAudio.
 - **High-Quality Mic (AAC-ELD, experimental):** Tray toggle for AirPods `0x58` microphone streaming decoded via `libfdk-aac` (48 kHz mono) into a virtual PulseAudio/PipeWire-Pulse source (`LibrePods_AirPods_Mic`). Gated on firmware major version `>= 8` (AirPods 3 on `6.x` does not support `0x58`).
-- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with Catppuccin Mocha (Dark) and Catppuccin Latte (Light) themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
+- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with default `libadwaita` dark and light themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
 
 ## Workspace Architecture
 
@@ -21,7 +55,7 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 | `crates/librepods-core` | Pure domain types & persistence (no GTK/BlueZ deps): `models`, `protocol_types`, `settings`, `autostart`, `crypto` |
 | `crates/librepods-bluetooth` | BlueZ L2CAP/AACP (`PSM 0x1001`), ATT, device discovery, BLE proximity monitor |
 | `crates/librepods-media` | MPRIS & PulseAudio media controller (ear detection, A2DP switching, CA ducking, stem track controls) |
-| `crates/librepods-ui` | Native GTK4/`libadwaita` UI, Catppuccin CSS (`style.rs`), reusable widgets, `ksni` tray icon |
+| `crates/librepods-ui` | Native GTK4/`libadwaita` UI, layout CSS (`style.rs`), reusable widgets, `ksni` tray icon |
 | `.` (`src/`) | Root `librepods` binary wiring CLI flags, BlueZ D-Bus watcher, device lifecycles, tray, and UI |
 
 Dependency flow:
@@ -150,23 +184,106 @@ just install PREFIX=/usr/local DESTDIR=""
 
 ### Nix (Flake & Classic)
 
+The package wraps `librepods` with `bluez` (`bluetoothctl`) and `pulseaudio` (`pactl`, `pacat`) on `PATH` and installs the desktop entry, icon, and AppStream metadata.
+
+#### Install or Run Without Cloning
+
+```bash
+# Run directly
+nix run github:rushabhp-droid/librepods-next
+
+# Install into your user profile
+nix profile install github:rushabhp-droid/librepods-next
+```
+
+#### Build & Develop From a Local Clone
+
 From the repository root:
 
 ```bash
 # Run directly
 nix run
 
-# Build package
+# Build package (outputs to ./result/bin/librepods)
 nix build
 
 # Enter dev shell (includes GTK4, libadwaita, BlueZ, PulseAudio, D-Bus, rust-analyzer, just)
 nix develop
 
-# Run checks (build + tests + clippy)
+# Run checks (build + tests + clippy + treefmt)
 nix flake check
 ```
 
 Classic `nix-build` and `nix-shell` are also supported via `default.nix` and `shell.nix` (`flake-compat`).
+
+#### Flake Input
+
+For NixOS, Home Manager, or overlay usage, add `librepods` to your `flake.nix`:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    librepods.url = "github:rushabhp-droid/librepods-next";
+  };
+}
+```
+
+#### NixOS Module
+
+Enable Bluetooth, install the package, and optionally configure BlueZ flags for Apple-only features and BLE monitoring:
+
+```nix
+# In your NixOS configuration
+imports = [ inputs.librepods.nixosModules.default ];
+
+services.librepods = {
+  enable = true;
+  # installPackage = true;            # default; adds package to environment.systemPackages
+  spoofAppleVendorId = true;          # sets DeviceID = bluetooth:004C:0000:0000
+  enableBluetoothExperimental = true; # sets Experimental = true for BLE advertisement monitor
+};
+```
+
+> [!NOTE]
+> `services.librepods.enable` sets `hardware.bluetooth.enable = lib.mkDefault true`. After enabling `spoofAppleVendorId`, you may need to re-pair your AirPods for Apple-only features (Hearing Aid, Transparency Customization, Loud Sound Reduction) to unlock.
+
+#### Home Manager Module
+
+Install the package for your user and optionally manage settings, per-device preferences, autostart, or a systemd user service:
+
+```nix
+# In your Home Manager configuration
+imports = [ inputs.librepods.homeManagerModules.default ];
+
+programs.librepods = {
+  enable = true;
+  autostart = true;        # creates ~/.config/autostart/me.rushabhp.librepods.desktop (--start-minimized)
+  # systemd.enable = true; # alternative to autostart (mutually exclusive)
+  # extraArgs = [ "--debug" ];
+
+  # Optional: omit (leave null) to keep ~/.config/librepods/app_settings.json writable from the GUI
+  settings = {
+    theme = "Dark";        # "Dark" or "Light" (default libadwaita)
+    tray_text_mode = true;
+    stem_control = true;
+  };
+
+  # Optional: per-device BLE auto-connect preferences (~/.config/librepods/preferences.json)
+  preferences = {
+    "AA:BB:CC:DD:EE:FF".autoConnect = true;
+  };
+};
+```
+
+#### Overlay
+
+To install `pkgs.librepods` directly without using the modules:
+
+```nix
+nixpkgs.overlays = [ inputs.librepods.overlays.default ];
+environment.systemPackages = [ pkgs.librepods ];
+```
 
 ## Hardware Setup & Troubleshooting
 

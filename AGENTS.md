@@ -20,12 +20,12 @@ Guidance for AI coding agents working in this repository.
 | `linux/crates/librepods-core/` | Pure domain types & persistence: `autostart.rs` (XDG `.desktop` autostart), `crypto.rs` (BLE `ah()` helper), `models.rs` (device metadata, typed enums, capabilities, state), `protocol_types.rs` (AACP opcodes, battery, control types, `LeBatteryUpdate`), `settings.rs` (XDG paths, `AppSettings`, `MyTheme`) |
 | `linux/crates/librepods-bluetooth/` | BlueZ/L2CAP/ATT/LE backend: `aacp.rs` (L2CAP PSM `0x1001`, `AACPManager`), `att.rs` (`ATTManager`), `discovery.rs`, `le.rs` (BLE proximity monitor), `managers.rs` (`DeviceManagers`) |
 | `linux/crates/librepods-media/` | MPRIS / PulseAudio integration: `controller.rs` (`MediaController`: ear detection pause/resume, CA ducking, stem track controls), `mic.rs` (`EldDecoder` via `libfdk-aac`, `VirtualMic`, `MicStreamController` for `0x58` AAC-ELD mic stream) |
-| `linux/crates/librepods-ui/` | Native GTK4 + `libadwaita` UI & tray: `window.rs` (`adw::Application`, rail, Settings w/ Launch at Login, Add Device), `style.rs` (Catppuccin Mocha Dark & Latte Light CSS), `components.rs`, `airpods.rs`, `nothing.rs`, `tray.rs` (`ksni`), `messages.rs` (`BluetoothUIMessage`) |
+| `linux/crates/librepods-ui/` | Native GTK4 + `libadwaita` UI & tray: `window.rs` (`adw::Application`, rail, Settings w/ Launch at Login, Add Device), `style.rs` (default `libadwaita` layout CSS), `components.rs`, `airpods.rs`, `nothing.rs`, `tray.rs` (`ksni`), `messages.rs` (`BluetoothUIMessage`) |
 | `linux/Justfile` | AppImage packaging and vendored source tarball creation |
 | `linux/flatpak/` | Flatpak manifest and metainfo |
 | `linux/arch/PKGBUILD` | Arch Linux package build script (`librepods-git`) |
 | `linux/README.md` | Linux (Rust + GTK4/`libadwaita`) setup, packaging, and troubleshooting guide |
-| `flake.nix`, `default.nix`, `shell.nix` | Nix build and dev shell definitions |
+| `flake.nix`, `default.nix`, `shell.nix`, `nix/` | Nix flake, overlay, NixOS & Home Manager modules, and dev shell definitions |
 | `.github/workflows/ci-linux.yml` | CI workflow for `main` and `linux-v*` tags |
 | `docs/control_commands.md`, `AAP Definitions.md` | Protocol documentation |
 
@@ -49,7 +49,7 @@ System development libraries required: `gtk4`, `libadwaita-1`, `dbus-1` (`libdbu
 
 - **Workspace dependency DAG:** `librepods-core` (no internal deps) → `librepods-bluetooth` → `librepods-media`; `librepods-ui` → `librepods-core`, `librepods-bluetooth`; root `librepods` binary wires all four together. Keep pure protocol types, models, settings, crypto, and autostart in `librepods-core` so they stay unit-testable without GTK or BlueZ.
 - **Formatting (`.editorconfig`):** UTF-8, LF line endings, trailing newline, 4-space indentation for `.rs` (and `.md`, `.cpp`, `.qml`, `.kt`, `.py`), 2-space default.
-- **UI styling:** Define all GTK4/`libadwaita` CSS styles (including `:root` custom properties for Catppuccin Mocha Dark and Latte Light) in `crates/librepods-ui/src/style.rs` and reusable widgets in `crates/librepods-ui/src/components.rs`. Escape literal `&` as `&amp;` in Adwaita row titles using Pango markup.
+- **UI styling:** Use default GTK4/`libadwaita` theming; keep only layout CSS for custom classes in `crates/librepods-ui/src/style.rs` (using `@` libadwaita semantic colors rather than hardcoded palette overrides) and reusable widgets in `crates/librepods-ui/src/components.rs`. Escape literal `&` as `&amp;` in Adwaita row titles using Pango markup.
 - **Fonts & icons:** Use the bundled open-source `DejaVuSans.ttf` (`DejaVu Sans`) in the tray renderer and GTK/Adwaita symbolic icons rather than proprietary `sf_pro.otf` or Apple private-use SF Symbols glyphs.
 - **Async boundary:** Do not spawn a new OS thread + `tokio::runtime::Runtime::new()` per UI action. Dispatch async Bluetooth writes from UI handlers onto the shared Tokio runtime handle and report failures via logging/UI feedback.
 - **No panics in UI/event paths:** Avoid `.unwrap()` / `.expect()` when reading locks, maps, or sending Bluetooth commands from UI handlers. Handle missing devices/managers gracefully.

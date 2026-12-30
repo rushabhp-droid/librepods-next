@@ -814,7 +814,7 @@ pub fn start_ui(
 
         let theme_row = adw::ActionRow::builder()
             .title("Theme")
-            .subtitle("Switch between Mocha (Dark) and Latte (Light).")
+            .subtitle("Switch between dark and light appearance.")
             .build();
         let tray_row = adw::SwitchRow::builder()
             .title("Show Battery Percentage in Tray")
