@@ -1,40 +1,31 @@
 use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
-use libpulse_binding::callbacks::ListResult;
-use libpulse_binding::context::introspect::SinkInfo;
-use libpulse_binding::context::{Context, FlagSet as ContextFlagSet};
-use libpulse_binding::def::Retval;
-use libpulse_binding::mainloop::standard::Mainloop;
-use libpulse_binding::operation::State as OperationState;
-use libpulse_binding::proplist::Proplist;
-use libpulse_binding::volume::{ChannelVolumes, Volume};
 use librepods_bluetooth::aacp::AACPManager;
 use librepods_core::protocol_types::{ControlCommandIdentifiers, EarDetectionStatus};
 use log::{debug, error, info, warn};
-use std::cell::RefCell;
-use std::process::Command;
-use std::rc::Rc;
+use serde_json::Value;
+use std::io::{self, Read};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-#[derive(Clone, Debug)]
-struct OwnedCardProfileInfo {
-    name: Option<String>,
-}
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const WIREPLUMBER_RESTART_TIMEOUT: Duration = Duration::from_secs(5);
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-#[derive(Clone, Debug)]
-struct OwnedCardInfo {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PwProfile {
     index: u32,
-    proplist: Proplist,
-    profiles: Vec<OwnedCardProfileInfo>,
+    name: String,
 }
 
-#[derive(Clone, Debug)]
-struct OwnedSinkInfo {
-    name: Option<String>,
-    proplist: Proplist,
-    volume: ChannelVolumes,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PwDeviceInfo {
+    id: u32,
+    mac: Option<String>,
+    device_name: Option<String>,
+    profiles: Vec<PwProfile>,
 }
 
 struct MediaControllerState {
@@ -51,6 +42,7 @@ struct MediaControllerState {
     disconnect_when_not_wearing: bool,
     conv_original_volume: Option<u32>,
     conv_conversation_started: bool,
+    conv_generation: u64,
     playback_listener_running: bool,
 }
 
@@ -70,6 +62,7 @@ impl MediaControllerState {
             disconnect_when_not_wearing: true,
             conv_original_volume: None,
             conv_conversation_started: false,
+            conv_generation: 0,
             playback_listener_running: false,
         }
     }
@@ -157,11 +150,16 @@ impl MediaController {
             drop(state);
 
             if !was_playing && is_playing {
-                let aacp_state = aacp_manager.state.lock().await;
-                if !aacp_state
-                    .ear_detection_status
-                    .contains(&EarDetectionStatus::InEar)
-                {
+                let (has_in_ear, connected_devices) = {
+                    let aacp_state = aacp_manager.state.lock().await;
+                    (
+                        aacp_state
+                            .ear_detection_status
+                            .contains(&EarDetectionStatus::InEar),
+                        aacp_state.connected_devices.clone(),
+                    )
+                };
+                if !has_in_ear {
                     info!("Media playback started but buds not in ear, skipping takeover");
                     continue;
                 }
@@ -171,7 +169,6 @@ impl MediaController {
 
                 info!("already connected locally, hijacking connection by asking AirPods");
 
-                let connected_devices = aacp_state.connected_devices.clone();
                 for device in connected_devices {
                     if device.mac != local_mac {
                         if let Err(e) = aacp_manager
@@ -221,6 +218,11 @@ impl MediaController {
             "Entering handle_ear_detection with old_statuses: {:?}, new_statuses: {:?}",
             old_statuses, new_statuses
         );
+
+        if new_statuses.is_empty() {
+            debug!("Received empty ear detection status list, ignoring");
+            return;
+        }
 
         let old_in_ear_data: Vec<bool> = old_statuses
             .iter()
@@ -316,42 +318,54 @@ impl MediaController {
 
     pub async fn activate_a2dp_profile(&self) {
         debug!("Entering activate_a2dp_profile");
-        let state = self.state.lock().await;
+        let (mac, cached_profile) = {
+            let state = self.state.lock().await;
+            (
+                state.connected_device_mac.clone(),
+                state.cached_a2dp_profile.clone(),
+            )
+        };
 
-        if state.connected_device_mac.is_empty() {
+        if mac.is_empty() {
             warn!("Connected device MAC is empty, cannot activate A2DP profile");
             return;
         }
 
-        let device_index = state.device_index;
-        let mac = state.connected_device_mac.clone();
-        drop(state);
+        let mut card = {
+            let mac_clone = mac.clone();
+            tokio::task::spawn_blocking(move || find_card_by_mac_sync(&mac_clone))
+                .await
+                .unwrap_or(None)
+        };
 
-        let mut current_device_index = device_index;
-
-        if current_device_index.is_none() {
-            warn!("Device index not found, trying to get it.");
-            current_device_index = self.get_audio_device_index(&mac).await;
-            if let Some(idx) = current_device_index {
-                self.state.lock().await.device_index = Some(idx);
-            } else {
-                warn!("Could not get device index. Cannot activate A2DP profile.");
-                return;
-            }
+        if let Some(ref c) = card {
+            self.state.lock().await.device_index = Some(c.id);
+        } else {
+            warn!("Could not get device index. Cannot activate A2DP profile.");
+            return;
         }
 
-        if !self.is_a2dp_profile_available().await {
+        let has_a2dp = card
+            .as_ref()
+            .is_some_and(|c| c.profiles.iter().any(|p| p.name.starts_with("a2dp-sink")));
+
+        if !has_a2dp {
             warn!("A2DP profile not available, attempting to restart WirePlumber");
             if self.restart_wire_plumber().await {
-                let mut state = self.state.lock().await;
-                state.device_index = self
-                    .get_audio_device_index(&state.connected_device_mac)
-                    .await;
+                let mac_clone = mac.clone();
+                card = tokio::task::spawn_blocking(move || find_card_by_mac_sync(&mac_clone))
+                    .await
+                    .unwrap_or(None);
+                let new_id = card.as_ref().map(|c| c.id);
+                self.state.lock().await.device_index = new_id;
                 debug!(
                     "Updated device_index after WirePlumber restart: {:?}",
-                    state.device_index
+                    new_id
                 );
-                if !self.is_a2dp_profile_available().await {
+                let retry_has_a2dp = card
+                    .as_ref()
+                    .is_some_and(|c| c.profiles.iter().any(|p| p.name.starts_with("a2dp-sink")));
+                if !retry_has_a2dp {
                     error!("A2DP profile still not available after WirePlumber restart");
                     return;
                 }
@@ -361,28 +375,35 @@ impl MediaController {
             }
         }
 
-        let preferred_profile = self.get_preferred_a2dp_profile().await;
-        if preferred_profile.is_empty() {
+        let Some(card) = card else {
+            error!("Device index not available for activating profile.");
+            return;
+        };
+
+        let Some(preferred_profile) = select_preferred_a2dp_profile(&card, &cached_profile) else {
             error!("No suitable A2DP profile found");
             return;
+        };
+
+        let card_id = card.id;
+        let profile_index = preferred_profile.index;
+        let profile_name = preferred_profile.name.clone();
+
+        if profile_name != cached_profile {
+            self.state.lock().await.cached_a2dp_profile = profile_name.clone();
         }
 
-        let device_index = self.state.lock().await.device_index;
-        if let Some(idx) = device_index {
-            info!("Activating A2DP profile for AirPods: {}", preferred_profile);
-            let profile_name = preferred_profile.clone();
-            let success =
-                tokio::task::spawn_blocking(move || set_card_profile_sync(idx, &profile_name))
-                    .await
-                    .unwrap_or(false);
+        info!("Activating A2DP profile for AirPods: {}", profile_name);
+        let success = tokio::task::spawn_blocking(move || {
+            set_card_profile_index_sync(card_id, profile_index)
+        })
+        .await
+        .unwrap_or(false);
 
-            if success {
-                info!("Successfully activated A2DP profile: {}", preferred_profile);
-            } else {
-                warn!("Failed to activate A2DP profile: {}", preferred_profile);
-            }
+        if success {
+            info!("Successfully activated A2DP profile: {}", profile_name);
         } else {
-            error!("Device index not available for activating profile.");
+            warn!("Failed to activate A2DP profile: {}", profile_name);
         }
     }
 
@@ -424,7 +445,10 @@ impl MediaController {
             paused_services
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            error!("Failed to join pause media task: {e}");
+            Vec::new()
+        });
 
         if !paused_services.is_empty() {
             info!("Paused {} media player(s) via DBus", paused_services.len());
@@ -471,7 +495,10 @@ impl MediaController {
             paused_count
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            error!("Failed to join pause-all media task: {e}");
+            0
+        });
 
         if paused_count > 0 {
             info!(
@@ -515,7 +542,10 @@ impl MediaController {
             resumed_count
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            error!("Failed to join resume media task: {e}");
+            0
+        });
 
         if resumed_count > 0 {
             info!("Resumed {} media player(s) via DBus", resumed_count);
@@ -535,92 +565,40 @@ impl MediaController {
         self.mpris_command("Previous").await;
     }
 
-    async fn is_a2dp_profile_available(&self) -> bool {
-        let index = match self.state.lock().await.device_index {
-            Some(i) => i,
-            None => {
-                debug!("Device index is None, returning false");
-                return false;
-            }
-        };
-
-        tokio::task::spawn_blocking(move || {
-            let available = get_card_info_list_sync()
-                .iter()
-                .find(|c| c.index == index)
-                .map(|card| {
-                    card.profiles
-                        .iter()
-                        .any(|p| p.name.as_ref().is_some_and(|n| n.starts_with("a2dp-sink")))
-                })
-                .unwrap_or(false);
-            debug!("A2DP profile available: {}", available);
-            available
-        })
-        .await
-        .unwrap_or(false)
-    }
-
-    async fn get_preferred_a2dp_profile(&self) -> String {
-        let state = self.state.lock().await;
-        let device_index = state.device_index;
-        let cached_profile = state.cached_a2dp_profile.clone();
-        drop(state);
-
-        let index = match device_index {
-            Some(i) => i,
-            None => return String::new(),
-        };
-
-        if !cached_profile.is_empty() && self.is_profile_available(index, &cached_profile).await {
-            debug!("Using cached A2DP profile: {}", cached_profile);
-            return cached_profile;
-        }
-
-        for profile in ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"] {
-            if self.is_profile_available(index, profile).await {
-                info!("Selected best available A2DP profile: {}", profile);
-                self.state.lock().await.cached_a2dp_profile = profile.to_string();
-                return profile.to_string();
-            }
-        }
-        debug!("No suitable profile found");
-        String::new()
-    }
-
-    async fn is_profile_available(&self, card_index: u32, profile: &str) -> bool {
-        let profile_name = profile.to_string();
-        tokio::task::spawn_blocking(move || {
-            let available = get_card_info_list_sync()
-                .iter()
-                .find(|c| c.index == card_index)
-                .map(|card| {
-                    card.profiles
-                        .iter()
-                        .any(|p| p.name.as_ref() == Some(&profile_name))
-                })
-                .unwrap_or(false);
-            debug!("Profile {} available: {}", profile_name, available);
-            available
-        })
-        .await
-        .unwrap_or(false)
-    }
-
     async fn restart_wire_plumber(&self) -> bool {
+        if std::path::Path::new("/.flatpak-info").exists() {
+            warn!("Skipping WirePlumber restart inside Flatpak sandbox");
+            return false;
+        }
         info!("Restarting WirePlumber to rediscover A2DP profiles");
-        let result = Command::new("systemctl")
-            .args(["--user", "restart", "wireplumber"])
-            .output();
+        let result = tokio::task::spawn_blocking(|| {
+            run_command_with_timeout(
+                Command::new("systemctl").args(["--user", "restart", "wireplumber"]),
+                WIREPLUMBER_RESTART_TIMEOUT,
+            )
+        })
+        .await;
 
         match result {
-            Ok(output) if output.status.success() => {
+            Ok(Ok(output)) if output.status.success() => {
                 info!("WirePlumber restarted successfully");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 true
             }
-            _ => {
-                error!("Failed to restart WirePlumber. Do you use wireplumber?");
+            Ok(Ok(output)) => {
+                error!(
+                    "Failed to restart WirePlumber ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                false
+            }
+            Ok(Err(e)) => {
+                error!("Failed to run systemctl to restart WirePlumber: {e}");
+                false
+            }
+            Err(e) => {
+                error!("Failed to join WirePlumber restart task: {e}");
                 false
             }
         }
@@ -632,61 +610,41 @@ impl MediaController {
         }
         let mac_clone = mac.to_string();
 
-        tokio::task::spawn_blocking(move || {
-            for card in get_card_info_list_sync() {
-                if let Some(device_string) = card.proplist.get_str("device.string")
-                    && device_string.contains(&mac_clone)
-                {
-                    info!(
-                        "Found audio device index for MAC {}: {}",
-                        mac_clone, card.index
-                    );
-                    return Some(card.index);
-                }
-            }
-            error!(
-                "No matching Bluetooth card found for MAC address: {}",
-                mac_clone
-            );
-            None
-        })
-        .await
-        .unwrap_or(None)
+        tokio::task::spawn_blocking(move || find_card_by_mac_sync(&mac_clone).map(|c| c.id))
+            .await
+            .unwrap_or(None)
     }
 
     pub async fn deactivate_a2dp_profile(&self) {
         debug!("Entering deactivate_a2dp_profile");
-        let mut state = self.state.lock().await;
+        let (mut device_index, mac) = {
+            let state = self.state.lock().await;
+            (state.device_index, state.connected_device_mac.clone())
+        };
 
-        if state.device_index.is_none() {
-            state.device_index = self
-                .get_audio_device_index(&state.connected_device_mac)
-                .await;
+        if mac.is_empty() {
+            warn!("Connected device MAC is empty, cannot deactivate A2DP profile");
+            return;
         }
 
-        let Some(device_index) = state.device_index else {
-            warn!("Connected device MAC or index is empty, cannot deactivate A2DP profile");
+        if device_index.is_none() {
+            device_index = self.get_audio_device_index(&mac).await;
+            if let Some(idx) = device_index {
+                self.state.lock().await.device_index = Some(idx);
+            }
+        }
+
+        let Some(device_index) = device_index else {
+            warn!("Connected device index is empty, cannot deactivate A2DP profile");
             return;
         };
-        if state.connected_device_mac.is_empty() {
-            warn!("Connected device MAC or index is empty, cannot deactivate A2DP profile");
-            return;
-        }
-        drop(state);
 
         info!("Deactivating A2DP profile for AirPods by setting to off");
 
-        let success = tokio::task::spawn_blocking(move || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                set_card_profile_sync(device_index, "off")
-            }))
-            .unwrap_or_else(|e| {
-                warn!("Panic in set_card_profile_sync: {:?}", e);
-                false
-            })
-        })
-        .await
-        .unwrap_or(false);
+        let success =
+            tokio::task::spawn_blocking(move || set_card_profile_sync(device_index, "off"))
+                .await
+                .unwrap_or(false);
 
         if success {
             info!("Successfully deactivated A2DP profile");
@@ -727,13 +685,20 @@ impl MediaController {
 
         match status {
             1 => {
-                let original = current_volume_opt.unwrap_or(0);
+                let Some(original) = current_volume_opt else {
+                    warn!(
+                        "Conversation start (1): could not read current volume for sink {}, skipping duck",
+                        sink
+                    );
+                    return;
+                };
                 debug!("Conversation start (1). Current volume: {}", original);
                 {
                     let mut state = self.state.lock().await;
                     if !state.conv_conversation_started {
                         state.conv_original_volume = Some(original);
                         state.conv_conversation_started = true;
+                        state.conv_generation = state.conv_generation.wrapping_add(1);
                     } else {
                         debug!(
                             "Conversation already started; not overwriting conv_original_volume"
@@ -742,13 +707,19 @@ impl MediaController {
                 }
                 if original > 25 {
                     let sink_clone = sink.clone();
-                    tokio::task::spawn_blocking(move || transition_sink_volume(&sink_clone, 25))
-                        .await
-                        .unwrap_or(false);
-                    info!(
-                        "Conversation start: lowered volume to 25% (original {})",
-                        original
-                    );
+                    let ok = tokio::task::spawn_blocking(move || {
+                        transition_sink_volume(&sink_clone, 25)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        info!(
+                            "Conversation start: lowered volume to 25% (original {})",
+                            original
+                        );
+                    } else {
+                        warn!("Conversation start: failed to lower volume to 25%");
+                    }
                 } else {
                     debug!("Original volume {} <= 25, not reducing to 25", original);
                 }
@@ -759,15 +730,19 @@ impl MediaController {
                     debug!("Conversation reduce (2). Original: {}", orig);
                     if orig > 15 {
                         let sink_clone = sink.clone();
-                        tokio::task::spawn_blocking(move || {
+                        let ok = tokio::task::spawn_blocking(move || {
                             transition_sink_volume(&sink_clone, 15)
                         })
                         .await
                         .unwrap_or(false);
-                        info!(
-                            "Conversation reduce: lowered volume to 15% (original {})",
-                            orig
-                        );
+                        if ok {
+                            info!(
+                                "Conversation reduce: lowered volume to 15% (original {})",
+                                orig
+                            );
+                        } else {
+                            warn!("Conversation reduce: failed to lower volume to 15%");
+                        }
                     } else {
                         debug!("Original {} <= 15, not reducing to 15", orig);
                     }
@@ -787,27 +762,41 @@ impl MediaController {
                 if let Some(orig) = conv_original {
                     let target = orig.min(25);
                     let sink_clone = sink.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let ok = tokio::task::spawn_blocking(move || {
                         transition_sink_volume(&sink_clone, target)
                     })
                     .await
                     .unwrap_or(false);
-                    info!(
-                        "Conversation partial increase (3): set volume to {} (original {})",
-                        target, orig
-                    );
+                    if ok {
+                        info!(
+                            "Conversation partial increase (3): set volume to {} (original {})",
+                            target, orig
+                        );
+                    } else {
+                        warn!(
+                            "Conversation partial increase (3): failed to set volume to {}",
+                            target
+                        );
+                    }
                 } else if let Some(orig_from_current) = current_volume_opt {
                     let target = orig_from_current.min(25);
                     let sink_clone = sink.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let ok = tokio::task::spawn_blocking(move || {
                         transition_sink_volume(&sink_clone, target)
                     })
                     .await
                     .unwrap_or(false);
-                    info!(
-                        "Conversation partial increase (3) with fallback current: set volume to {} (measured {})",
-                        target, orig_from_current
-                    );
+                    if ok {
+                        info!(
+                            "Conversation partial increase (3) with fallback current: set volume to {} (measured {})",
+                            target, orig_from_current
+                        );
+                    } else {
+                        warn!(
+                            "Conversation partial increase (3): failed to set volume to {}",
+                            target
+                        );
+                    }
                 } else {
                     debug!("No original volume known for status 3, skipping");
                 }
@@ -862,27 +851,41 @@ impl MediaController {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|e| error!("Failed to join MPRIS command task: {e}"));
     }
 
     async fn restore_volume_if_needed(&self, sink: &str) {
-        let maybe_original = {
-            let mut state = self.state.lock().await;
+        let (maybe_original, conv_gen) = {
+            let state = self.state.lock().await;
             if state.conv_conversation_started {
-                let orig = state.conv_original_volume;
-                state.conv_original_volume = None;
-                state.conv_conversation_started = false;
-                orig
+                (state.conv_original_volume, state.conv_generation)
             } else {
                 return;
             }
         };
 
-        if let Some(orig) = maybe_original {
+        let restored = if let Some(orig) = maybe_original {
             let sink = sink.to_string();
-            tokio::task::spawn_blocking(move || transition_sink_volume(&sink, orig))
+            let ok = tokio::task::spawn_blocking(move || transition_sink_volume(&sink, orig))
                 .await
                 .unwrap_or(false);
+            if !ok {
+                warn!(
+                    "Conversation end: failed to restore volume to {}%; retaining saved volume",
+                    orig
+                );
+            }
+            ok
+        } else {
+            true
+        };
+
+        if restored {
+            let mut state = self.state.lock().await;
+            if state.conv_conversation_started && state.conv_generation == conv_gen {
+                state.conv_original_volume = None;
+                state.conv_conversation_started = false;
+            }
         }
     }
 
@@ -906,154 +909,383 @@ impl MediaController {
     }
 }
 
-// --- PulseAudio helpers ---
+// --- Native PipeWire / WirePlumber helpers ---
 
-fn pulse_connect() -> Option<(Mainloop, Context)> {
-    let mut mainloop = Mainloop::new()?;
-    let mut context = Context::new(&mainloop, "LibrePods")?;
-    context
-        .connect(None, ContextFlagSet::NOAUTOSPAWN, None)
-        .ok()?;
-    loop {
-        if matches!(
-            mainloop.iterate(true),
-            libpulse_binding::mainloop::standard::IterateResult::Err(_)
-                | libpulse_binding::mainloop::standard::IterateResult::Quit(_)
-        ) {
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // Drain stdout/stderr on helper threads so large output (e.g., pw-dump) cannot block on pipe buffers.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
+                }
+                std::thread::sleep(COMMAND_POLL_INTERVAL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(e);
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn pw_dump_objects_with_timeout(timeout: Duration) -> Option<Vec<Value>> {
+    let output = match run_command_with_timeout(&mut Command::new("pw-dump"), timeout) {
+        Ok(out) => out,
+        Err(e) => {
+            warn!("pw-dump failed: {e}");
             return None;
         }
-        match context.get_state() {
-            libpulse_binding::context::State::Ready => break,
-            libpulse_binding::context::State::Failed
-            | libpulse_binding::context::State::Terminated => return None,
-            _ => {}
-        }
-    }
-    Some((mainloop, context))
-}
-
-fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
-    let (mut mainloop, context) = match pulse_connect() {
-        Some(c) => c,
-        None => return vec![],
     };
-
-    let introspector = context.introspect();
-    let cards: Rc<RefCell<Vec<OwnedCardInfo>>> = Rc::new(RefCell::new(Vec::new()));
-    let op = introspector.get_card_info_list({
-        let cards = cards.clone();
-        move |result| {
-            if let ListResult::Item(item) = result {
-                let profiles = item
-                    .profiles
-                    .iter()
-                    .map(|p| OwnedCardProfileInfo {
-                        name: p.name.as_ref().map(|n| n.to_string()),
-                    })
-                    .collect();
-                cards.borrow_mut().push(OwnedCardInfo {
-                    index: item.index,
-                    proplist: item.proplist.clone(),
-                    profiles,
-                });
-            }
-        }
-    });
-
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(true);
-    }
-    drop(op);
-    mainloop.quit(Retval(0));
-    Rc::try_unwrap(cards)
-        .map(RefCell::into_inner)
-        .unwrap_or_else(|rc| rc.borrow().clone())
-}
-
-fn get_sink_volume_percent_by_name_sync(sink_name: &str) -> Option<u32> {
-    let (mut mainloop, context) = pulse_connect()?;
-    let introspector = context.introspect();
-    let sink_info: Rc<RefCell<Option<OwnedSinkInfo>>> = Rc::new(RefCell::new(None));
-    let op = introspector.get_sink_info_by_name(sink_name, {
-        let sink_info = sink_info.clone();
-        move |result: ListResult<&SinkInfo>| {
-            if let ListResult::Item(item) = result {
-                *sink_info.borrow_mut() = Some(OwnedSinkInfo {
-                    name: item.name.as_ref().map(|s| s.to_string()),
-                    proplist: item.proplist.clone(),
-                    volume: item.volume,
-                });
-            }
-        }
-    });
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(true);
-    }
-    mainloop.quit(Retval(0));
-
-    let borrowed = sink_info.borrow();
-    let info = borrowed.as_ref()?;
-    let channels = info.volume.len();
-    if channels == 0 {
+    if !output.status.success() {
+        warn!(
+            "pw-dump exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
         return None;
     }
-    let total: f64 = info.volume.get().iter().map(|v| v.0 as f64).sum();
-    let percent = ((total / channels as f64 / Volume::NORMAL.0 as f64) * 100.0).round() as u32;
-    Some(percent)
+    match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(Value::Array(items)) => Some(items),
+        Ok(_) => {
+            warn!("pw-dump returned unexpected JSON root type");
+            None
+        }
+        Err(e) => {
+            warn!("Failed to parse pw-dump JSON: {e}");
+            None
+        }
+    }
 }
 
-fn set_card_profile_sync(card_index: u32, profile_name: &str) -> bool {
-    let (mut mainloop, context) = match pulse_connect() {
-        Some(c) => c,
-        None => return false,
-    };
-    let mut introspector = context.introspect();
-    let op = introspector.set_card_profile_by_index(card_index, profile_name, None);
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(true);
-    }
-    mainloop.quit(Retval(0));
-    true
+pub(crate) fn pw_dump_objects() -> Option<Vec<Value>> {
+    pw_dump_objects_with_timeout(COMMAND_TIMEOUT)
 }
 
-pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
-    let (mut mainloop, context) = match pulse_connect() {
-        Some(c) => c,
-        None => return false,
-    };
-    let mut introspector = context.introspect();
-    let sink_info: Rc<RefCell<Option<OwnedSinkInfo>>> = Rc::new(RefCell::new(None));
-    let op = introspector.get_sink_info_by_name(sink_name, {
-        let sink_info = sink_info.clone();
-        move |result: ListResult<&SinkInfo>| {
-            if let ListResult::Item(item) = result {
-                *sink_info.borrow_mut() = Some(OwnedSinkInfo {
-                    name: item.name.as_ref().map(|s| s.to_string()),
-                    proplist: item.proplist.clone(),
-                    volume: item.volume,
-                });
-            }
+fn parse_cards_from_pw_dump(objects: &[Value]) -> Vec<PwDeviceInfo> {
+    let mut cards = Vec::new();
+    for obj in objects {
+        if obj.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Device") {
+            continue;
         }
-    });
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(true);
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let info = obj.get("info");
+        let props = info.and_then(|i| i.get("props"));
+        let mac = props
+            .and_then(|p| p.get("api.bluez5.address"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let device_name = props
+            .and_then(|p| p.get("device.name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let profiles = info
+            .and_then(|i| i.get("params"))
+            .and_then(|p| p.get("EnumProfile"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        if p.get("available").and_then(Value::as_str) == Some("no") {
+                            return None;
+                        }
+                        let index = p
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())?;
+                        let name = p.get("name").and_then(Value::as_str)?.to_string();
+                        Some(PwProfile { index, name })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        cards.push(PwDeviceInfo {
+            id,
+            mac,
+            device_name,
+            profiles,
+        });
     }
+    cards
+}
 
-    if let Some(info) = sink_info.borrow().as_ref() {
-        let channels = info.volume.len();
-        let mut new_volumes = ChannelVolumes::default();
-        let raw = (((target_volume as f64) / 100.0) * (Volume::NORMAL.0 as f64)).round() as u32;
-        new_volumes.set(channels, Volume(raw));
+fn find_audio_device_in_cards<'a>(
+    cards: &'a [PwDeviceInfo],
+    mac: &str,
+) -> Option<&'a PwDeviceInfo> {
+    if mac.is_empty() {
+        return None;
+    }
+    let mac_underscore = mac.replace(':', "_").to_uppercase();
+    cards.iter().find(|c| {
+        c.mac
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(mac))
+            || c.device_name
+                .as_deref()
+                .is_some_and(|n| n.to_uppercase().contains(&mac_underscore))
+    })
+}
 
-        let op = introspector.set_sink_volume_by_name(sink_name, &new_volumes, None);
-        while op.get_state() == OperationState::Running {
-            mainloop.iterate(true);
+fn find_card_by_mac_sync(mac: &str) -> Option<PwDeviceInfo> {
+    if mac.is_empty() {
+        return None;
+    }
+    let objects = pw_dump_objects()?;
+    let cards = parse_cards_from_pw_dump(&objects);
+    match find_audio_device_in_cards(&cards, mac) {
+        Some(card) => {
+            info!(
+                "Found PipeWire Bluetooth device id for MAC {}: {}",
+                mac, card.id
+            );
+            Some(card.clone())
         }
-        mainloop.quit(Retval(0));
-        true
-    } else {
-        error!("Sink not found: {}", sink_name);
-        false
+        None => {
+            error!(
+                "No matching PipeWire Bluetooth device found for MAC address: {}",
+                mac
+            );
+            None
+        }
+    }
+}
+
+fn select_preferred_a2dp_profile<'a>(
+    card: &'a PwDeviceInfo,
+    cached_profile: &str,
+) -> Option<&'a PwProfile> {
+    if !cached_profile.is_empty()
+        && let Some(p) = card.profiles.iter().find(|p| p.name == cached_profile)
+    {
+        debug!("Using cached A2DP profile: {}", cached_profile);
+        return Some(p);
+    }
+    for name in ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"] {
+        if let Some(p) = card.profiles.iter().find(|p| p.name == name) {
+            info!("Selected best available A2DP profile: {}", name);
+            return Some(p);
+        }
+    }
+    debug!("No suitable profile found");
+    None
+}
+
+fn parse_sink_id_for_mac(objects: &[Value], mac: &str) -> Option<u32> {
+    if mac.is_empty() {
+        return None;
+    }
+    let mac_underscore = mac.replace(':', "_").to_uppercase();
+    let cards = parse_cards_from_pw_dump(objects);
+    let card_id = find_audio_device_in_cards(&cards, mac).map(|c| c.id);
+
+    let mut addr_match = None;
+    let mut name_match = None;
+
+    for obj in objects {
+        if obj.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = obj.get("info").and_then(|i| i.get("props")) else {
+            continue;
+        };
+        if props.get("media.class").and_then(Value::as_str) != Some("Audio/Sink") {
+            continue;
+        }
+        let Some(node_id) = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+
+        if card_id.is_some()
+            && props
+                .get("device.id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                == card_id
+        {
+            return Some(node_id);
+        }
+        if addr_match.is_none()
+            && props
+                .get("api.bluez5.address")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case(mac))
+        {
+            addr_match = Some(node_id);
+        }
+        if name_match.is_none()
+            && props
+                .get("node.name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.to_uppercase().contains(&mac_underscore))
+        {
+            name_match = Some(node_id);
+        }
+    }
+    addr_match.or(name_match)
+}
+
+fn parse_wpctl_volume_percent(output: &str) -> Option<u32> {
+    let val_str = output
+        .split_whitespace()
+        .skip_while(|t| *t != "Volume:")
+        .nth(1)?;
+    let vol: f64 = val_str.parse().ok()?;
+    if !vol.is_finite() || vol < 0.0 {
+        return None;
+    }
+    Some((vol.min(1.5) * 100.0).round() as u32)
+}
+
+fn get_sink_volume_percent_by_name_sync(sink_id: &str) -> Option<u32> {
+    let output = match run_command_with_timeout(
+        Command::new("wpctl").args(["get-volume", sink_id]),
+        COMMAND_TIMEOUT,
+    ) {
+        Ok(out) => out,
+        Err(e) => {
+            warn!("wpctl get-volume {} failed: {e}", sink_id);
+            return None;
+        }
+    };
+    if !output.status.success() {
+        warn!(
+            "wpctl get-volume {} failed: {}",
+            sink_id,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return None;
+    }
+    parse_wpctl_volume_percent(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn set_card_profile_index_sync(card_id: u32, profile_index: u32) -> bool {
+    match run_command_with_timeout(
+        Command::new("wpctl").args([
+            "set-profile",
+            &card_id.to_string(),
+            &profile_index.to_string(),
+        ]),
+        COMMAND_TIMEOUT,
+    ) {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            error!(
+                "wpctl set-profile {} {} failed: {}",
+                card_id,
+                profile_index,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            error!("Failed to run wpctl set-profile: {e}");
+            false
+        }
+    }
+}
+
+fn set_card_profile_sync(card_id: u32, profile_name: &str) -> bool {
+    let Some(objects) = pw_dump_objects() else {
+        return false;
+    };
+    let Some(profile_index) = parse_cards_from_pw_dump(&objects)
+        .into_iter()
+        .find(|c| c.id == card_id)
+        .and_then(|c| c.profiles.into_iter().find(|p| p.name == profile_name))
+        .map(|p| p.index)
+    else {
+        warn!(
+            "PipeWire profile '{}' not found for device id {}",
+            profile_name, card_id
+        );
+        return false;
+    };
+
+    set_card_profile_index_sync(card_id, profile_index)
+}
+
+pub fn transition_sink_volume(sink_id: &str, target_volume: u32) -> bool {
+    let pct = format!("{}%", target_volume.min(150));
+    match run_command_with_timeout(
+        Command::new("wpctl").args(["set-volume", sink_id, &pct]),
+        COMMAND_TIMEOUT,
+    ) {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            error!(
+                "wpctl set-volume {} {} failed: {}",
+                sink_id,
+                pct,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            error!("Failed to run wpctl set-volume: {e}");
+            false
+        }
     }
 }
 
@@ -1064,54 +1296,121 @@ async fn get_sink_name_by_mac(mac: &str) -> Option<String> {
     let mac_clone = mac.to_string();
 
     tokio::task::spawn_blocking(move || {
-        let (mut mainloop, context) = pulse_connect()?;
-        let introspector = context.introspect();
-        let sink_list: Rc<RefCell<Vec<OwnedSinkInfo>>> = Rc::new(RefCell::new(Vec::new()));
-        let op = introspector.get_sink_info_list({
-            let sink_list = sink_list.clone();
-            move |result: ListResult<&SinkInfo>| {
-                if let ListResult::Item(item) = result {
-                    sink_list.borrow_mut().push(OwnedSinkInfo {
-                        name: item.name.as_ref().map(|s| s.to_string()),
-                        proplist: item.proplist.clone(),
-                        volume: item.volume,
-                    });
-                }
+        let objects = pw_dump_objects()?;
+        match parse_sink_id_for_mac(&objects, &mac_clone) {
+            Some(id) => {
+                info!("Found PipeWire sink id for MAC {}: {}", mac_clone, id);
+                Some(id.to_string())
             }
-        });
-        while op.get_state() == OperationState::Running {
-            mainloop.iterate(true);
-        }
-        mainloop.quit(Retval(0));
-
-        for sink in sink_list.borrow().iter() {
-            if let Some(device_string) = sink.proplist.get_str("device.string")
-                && device_string
-                    .to_uppercase()
-                    .contains(&mac_clone.to_uppercase())
-                && let Some(name) = &sink.name
-            {
-                info!("Found sink name for MAC {}: {}", mac_clone, name);
-                return Some(name.to_string());
-            }
-            if let Some(bluez_path) = sink.proplist.get_str("bluez.path") {
-                let mac_from_path = bluez_path
-                    .split('/')
-                    .next_back()
-                    .unwrap_or("")
-                    .replace("dev_", "")
-                    .replace('_', ":");
-                if mac_from_path.eq_ignore_ascii_case(&mac_clone)
-                    && let Some(name) = &sink.name
-                {
-                    info!("Found sink name for MAC {}: {}", mac_clone, name);
-                    return Some(name.to_string());
-                }
+            None => {
+                error!(
+                    "No matching PipeWire sink found for MAC address: {}",
+                    mac_clone
+                );
+                None
             }
         }
-        error!("No matching sink found for MAC address: {}", mac_clone);
-        None
     })
     .await
     .unwrap_or(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wpctl_volume_output() {
+        assert_eq!(parse_wpctl_volume_percent("Volume: 0.75\n"), Some(75));
+        assert_eq!(
+            parse_wpctl_volume_percent("Volume: 0.42 [MUTED]\n"),
+            Some(42)
+        );
+        assert_eq!(parse_wpctl_volume_percent("Volume: 0.00"), Some(0));
+        assert_eq!(parse_wpctl_volume_percent("Volume: 1.25"), Some(125));
+        assert_eq!(parse_wpctl_volume_percent("Volume: 2.00"), Some(150));
+        assert_eq!(parse_wpctl_volume_percent("Volume: NaN"), None);
+        assert_eq!(parse_wpctl_volume_percent("Volume: inf"), None);
+        assert_eq!(parse_wpctl_volume_percent("Volume: -0.50"), None);
+        assert_eq!(parse_wpctl_volume_percent("not a volume"), None);
+    }
+
+    #[test]
+    fn parses_pipewire_cards_and_sink_for_mac() {
+        let sample: Value = serde_json::json!([
+            {
+                "id": 96,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.name": "bluez_card.AA_BB_CC_DD_EE_FF",
+                        "device.api": "bluez5",
+                        "api.bluez5.address": "AA:BB:CC:DD:EE:FF"
+                    },
+                    "params": {
+                        "EnumProfile": [
+                            { "index": 0, "name": "off" },
+                            { "index": 131076, "name": "a2dp-sink", "available": "no" },
+                            { "index": 131074, "name": "a2dp-sink-sbc_xq", "available": "yes" }
+                        ]
+                    }
+                }
+            },
+            {
+                "id": 110,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "bluez_output.AA_BB_CC_DD_EE_FF.legacy"
+                    }
+                }
+            },
+            {
+                "id": 120,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "device.id": 96,
+                        "node.name": "bluez_output.AA_BB_CC_DD_EE_FF.1"
+                    }
+                }
+            }
+        ]);
+        let objects = sample.as_array().unwrap();
+        let cards = parse_cards_from_pw_dump(objects);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, 96);
+        assert_eq!(cards[0].profiles.len(), 2);
+        assert_eq!(cards[0].profiles[1].index, 131074);
+        assert_eq!(
+            select_preferred_a2dp_profile(&cards[0], "").map(|p| p.index),
+            Some(131074)
+        );
+        assert_eq!(
+            parse_sink_id_for_mac(objects, "aa:bb:cc:dd:ee:ff"),
+            Some(120)
+        );
+        assert_eq!(parse_sink_id_for_mac(objects, ""), None);
+        assert_eq!(parse_sink_id_for_mac(objects, "11:22:33:44:55:66"), None);
+    }
+
+    #[test]
+    fn run_command_with_timeout_handles_success_and_timeout() {
+        let ok_out = run_command_with_timeout(
+            Command::new("sh").args(["-c", "printf hello"]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(ok_out.status.success());
+        assert_eq!(ok_out.stdout, b"hello");
+
+        let err = run_command_with_timeout(
+            Command::new("sh").args(["-c", "sleep 2"]),
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 }

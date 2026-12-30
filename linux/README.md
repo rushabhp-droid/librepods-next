@@ -1,6 +1,6 @@
 # LibrePods for Linux (Rust + GTK4 / libadwaita)
 
-Native Linux desktop application for controlling Apple AirPods (and experimental Nothing earbuds support) over Bluetooth using BlueZ, L2CAP/AACP, PulseAudio/MPRIS, and a system tray indicator.
+Native Linux desktop application for controlling Apple AirPods (and experimental Nothing earbuds support) over Bluetooth using BlueZ, L2CAP/AACP, PipeWire/WirePlumber/MPRIS, and a system tray indicator.
 
 ## Screenshots
 
@@ -45,8 +45,8 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 - **Model-Aware Feature Gating:** Displays only the controls supported by the connected AirPods model (for example, AirPods 3 shows stem controls and chime volume without unsupported ANC/Adaptive controls).
 - **Noise Control Modes:** Switch between Off, Transparency, Adaptive, and Noise Cancellation on supported models, plus Adaptive Audio strength and Listening Mode cycle configuration.
 - **Audio & Calls:** Conversational Awareness, Personalized Volume, Volume Swipe, Mic Mode, Call Management, Ear Detection, Automatic Connection, Sleep Detection, In-Case Tone, and Hearing Aid toggles (hardware/model dependent).
-- **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS/PulseAudio.
-- **High-Quality Mic (AAC-ELD, experimental):** Tray toggle for AirPods `0x58` microphone streaming decoded via `libfdk-aac` (48 kHz mono) into a virtual PulseAudio/PipeWire-Pulse source (`LibrePods_AirPods_Mic`). Gated on firmware major version `>= 8` (AirPods 3 on `6.x` does not support `0x58`).
+- **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS and native PipeWire/WirePlumber.
+- **High-Quality Mic (AAC-ELD, experimental):** Tray toggle for AirPods `0x58` microphone streaming decoded via `libfdk-aac` (48 kHz mono) into a native PipeWire virtual source (`librepods_mic` via `pw-loopback` + `pw-cat`). Gated on firmware major version `>= 8` (AirPods 3 on `6.x` does not support `0x58`).
 - **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI following the system color scheme, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
 
 ## Workspace Architecture
@@ -57,7 +57,7 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 | --- | --- |
 | `crates/librepods-core` | Pure domain types & persistence (no GTK/BlueZ deps): `models`, `protocol_types`, `settings`, `autostart`, `crypto` |
 | `crates/librepods-bluetooth` | BlueZ L2CAP/AACP (`PSM 0x1001`), ATT, device discovery, BLE proximity monitor |
-| `crates/librepods-media` | MPRIS & PulseAudio media controller (ear detection, A2DP switching, CA ducking, stem track controls) |
+| `crates/librepods-media` | MPRIS & native PipeWire/WirePlumber media controller (ear detection, A2DP switching, CA ducking, stem track controls, virtual mic) |
 | `crates/librepods-ui` | Native GTK4/`libadwaita` UI, layout CSS (`style.rs`), reusable widgets, `ksni` tray icon |
 | `.` (`src/`) | Root `librepods` binary wiring CLI flags, BlueZ D-Bus watcher, device lifecycles, tray, and UI |
 
@@ -78,26 +78,26 @@ Runtime & build dependencies:
 - **GTK4** (`>= 4.14`) and **libadwaita** (`>= 1.5`)
 - **BlueZ** (running `bluetoothd`)
 - **D-Bus** development library (`dbus-1`)
-- **PulseAudio** client library (`libpulse`; works with PipeWire via `pipewire-pulse`)
+- **PipeWire & WirePlumber** (native `pw-dump`, `pw-loopback`, `pw-cat`, and `wpctl` — PipeWire only; no PulseAudio dependency)
 - **Fraunhofer FDK AAC** (`libfdk-aac`, for AirPods `0x58` AAC-ELD high-quality mic decoding on firmware `8+`)
 - **pkg-config**
 
 ### Arch Linux / EndeavourOS / CachyOS
 
 ```bash
-sudo pacman -S rust gtk4 libadwaita dbus libpulse libfdk-aac bluez pkgconf
+sudo pacman -S rust gtk4 libadwaita dbus pipewire wireplumber libfdk-aac bluez pkgconf
 ```
 
 ### Debian / Ubuntu (24.04+)
 
 ```bash
-sudo apt-get install pkg-config libdbus-1-dev libpulse-dev libfdk-aac-dev libgtk-4-dev libadwaita-1-dev bluez
+sudo apt-get install pkg-config libdbus-1-dev pipewire wireplumber libfdk-aac-dev libgtk-4-dev libadwaita-1-dev bluez
 ```
 
 ### Fedora
 
 ```bash
-sudo dnf install pkg-config dbus-devel pulseaudio-libs-devel fdk-aac-devel gtk4-devel libadwaita-devel bluez
+sudo dnf install pkg-config dbus-devel pipewire wireplumber fdk-aac-devel gtk4-devel libadwaita-devel bluez
 ```
 
 ## Building, Running & Testing
@@ -129,7 +129,8 @@ cargo test --workspace --manifest-path linux/Cargo.toml
 
 ### Configuration & Data Paths
 
-- Settings: `$XDG_CONFIG_HOME/librepods/app_settings.json` (stores `tray_text_mode` and `stem_control`; any legacy `theme` field is ignored; automatically migrates legacy `$XDG_DATA_HOME/librepods/app_settings.json`)
+- Settings: `$XDG_CONFIG_HOME/librepods/app_settings.toml` (stores `tray_text_mode` and `stem_control`; any legacy `theme` field is ignored; automatically migrates legacy `app_settings.json` from `$XDG_CONFIG_HOME/librepods/` or `$XDG_DATA_HOME/`)
+- Per-device preferences: `$XDG_CONFIG_HOME/librepods/preferences.toml` (falls back to legacy `preferences.json` if present)
 - Cached devices: `$XDG_DATA_HOME/librepods/devices.json`
 - Launch at Login entry: `$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop` (uses `$APPIMAGE` when running from an AppImage)
 
@@ -187,7 +188,7 @@ just install PREFIX=/usr/local DESTDIR=""
 
 ### Nix (Flake & Classic)
 
-The package wraps `librepods` with `bluez` (`bluetoothctl`) and `pulseaudio` (`pactl`, `pacat`) on `PATH` and installs the desktop entry, icon, and AppStream metadata.
+The package wraps `librepods` with `bluez` (`bluetoothctl`), `pipewire` (`pw-dump`, `pw-loopback`, `pw-cat`), and `wireplumber` (`wpctl`) on `PATH` and installs the desktop entry, icon, and AppStream metadata.
 
 #### Install or Run Without Cloning
 
@@ -210,7 +211,7 @@ nix run
 # Build package (outputs to ./result/bin/librepods)
 nix build
 
-# Enter dev shell (includes GTK4, libadwaita, BlueZ, PulseAudio, D-Bus, rust-analyzer, just)
+# Enter dev shell (includes GTK4, libadwaita, BlueZ, PipeWire, WirePlumber, D-Bus, rust-analyzer, just)
 nix develop
 
 # Run checks (build + tests + clippy + treefmt)
@@ -265,13 +266,13 @@ programs.librepods = {
   # systemd.enable = true; # alternative to autostart (mutually exclusive)
   # extraArgs = [ "--debug" ];
 
-  # Optional: omit (leave null) to keep ~/.config/librepods/app_settings.json writable from the GUI
+  # Optional: omit (leave null) to keep ~/.config/librepods/app_settings.toml writable from the GUI
   settings = {
     tray_text_mode = true;
     stem_control = true;
   };
 
-  # Optional: per-device BLE auto-connect preferences (~/.config/librepods/preferences.json)
+  # Optional: per-device BLE auto-connect preferences (~/.config/librepods/preferences.toml)
   preferences = {
     "AA:BB:CC:DD:EE:FF".autoConnect = true;
   };
@@ -305,21 +306,15 @@ sudo systemctl restart bluetooth
 
 ### Media Controls (Play / Pause / Skip) Not Working
 
-- **PipeWire / WirePlumber (recommended):** create `~/.config/wireplumber/wireplumber.conf.d/51-bluez-avrcp.conf`:
+LibrePods is PipeWire-only. Create `~/.config/wireplumber/wireplumber.conf.d/51-bluez-avrcp.conf`:
 
-  ```conf
-  monitor.bluez.properties = {
-    bluez5.dummy-avrcp-player = true
-  }
-  ```
+```conf
+monitor.bluez.properties = {
+  bluez5.dummy-avrcp-player = true
+}
+```
 
-  Then run `systemctl --user restart wireplumber`. Do not run `mpris-proxy` alongside WirePlumber.
-
-- **PulseAudio:** enable `mpris-proxy`:
-
-  ```bash
-  systemctl --user enable --now mpris-proxy
-  ```
+Then run `systemctl --user restart wireplumber`. Do not run `mpris-proxy` alongside WirePlumber.
 
 ### BLE Monitor `UnknownMethod` Error
 

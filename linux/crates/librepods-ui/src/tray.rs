@@ -52,6 +52,48 @@ impl MyTray {
     }
 }
 
+const OPTIONS_WITH_OFF: &[(&str, u8)] = &[
+    ("Off", 0x01),
+    ("Noise Cancellation", 0x02),
+    ("Transparency", 0x03),
+    ("Adaptive", 0x04),
+];
+const OPTIONS_NO_OFF: &[(&str, u8)] = &[
+    ("Noise Cancellation", 0x02),
+    ("Transparency", 0x03),
+    ("Adaptive", 0x04),
+];
+
+fn battery_display_level(
+    headphone: Option<u8>,
+    headphone_status: Option<BatteryStatus>,
+    left: Option<u8>,
+    left_status: Option<BatteryStatus>,
+    right: Option<u8>,
+    right_status: Option<BatteryStatus>,
+) -> Option<u8> {
+    if let Some(h) = headphone {
+        return (headphone_status != Some(BatteryStatus::Disconnected)).then_some(h);
+    }
+    let l = left.filter(|_| left_status != Some(BatteryStatus::Disconnected));
+    let r = right.filter(|_| right_status != Some(BatteryStatus::Disconnected));
+    match (l, r) {
+        (Some(lv), Some(rv)) => Some(lv.min(rv)),
+        (Some(lv), None) => Some(lv),
+        (None, Some(rv)) => Some(rv),
+        (None, None) => None,
+    }
+}
+
+fn fitted_text_scale(raw_width: f32, base_scale: f32, canvas_width: f32, padding: f32) -> f32 {
+    let max_width = (canvas_width - padding).max(1.0);
+    if raw_width > max_width && raw_width > 0.0 {
+        base_scale * (max_width / raw_width)
+    } else {
+        base_scale
+    }
+}
+
 impl ksni::Tray for MyTray {
     fn id(&self) -> String {
         "librepods".into()
@@ -60,30 +102,16 @@ impl ksni::Tray for MyTray {
         "LibrePods".into()
     }
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let text = {
-            let mut levels: Vec<u8> = Vec::new();
-            if let Some(h) = self.battery_headphone {
-                if self.battery_headphone_status != Some(BatteryStatus::Disconnected) {
-                    levels.push(h);
-                }
-            } else {
-                if let Some(l) = self.battery_l
-                    && self.battery_l_status != Some(BatteryStatus::Disconnected)
-                {
-                    levels.push(l);
-                }
-                if let Some(r) = self.battery_r
-                    && self.battery_r_status != Some(BatteryStatus::Disconnected)
-                {
-                    levels.push(r);
-                }
-            }
-            levels
-                .iter()
-                .min()
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "?".to_string())
-        };
+        let text = battery_display_level(
+            self.battery_headphone,
+            self.battery_headphone_status,
+            self.battery_l,
+            self.battery_l_status,
+            self.battery_r,
+            self.battery_r_status,
+        )
+        .map(|b| b.to_string())
+        .unwrap_or_else(|| "?".to_string());
         let is_charging = |s: Option<BatteryStatus>| {
             matches!(
                 s,
@@ -140,8 +168,10 @@ impl ksni::Tray for MyTray {
                 label: "Open Window".into(),
                 icon_name: "window-new".into(),
                 activate: Box::new(|this: &mut Self| {
-                    if let Some(tx) = &this.ui_tx {
-                        let _ = tx.send(BluetoothUIMessage::OpenWindow);
+                    if let Some(tx) = &this.ui_tx
+                        && let Err(e) = tx.send(BluetoothUIMessage::OpenWindow)
+                    {
+                        log::warn!("Tray failed to send OpenWindow: {}", e);
                     }
                 }),
                 ..Default::default()
@@ -152,40 +182,39 @@ impl ksni::Tray for MyTray {
         if self.connected && self.supports_listening_mode {
             let allow_off = self.allow_off_option == Some(0x01);
             let options = if allow_off {
-                vec![
-                    ("Off", 0x01),
-                    ("Noise Cancellation", 0x02),
-                    ("Transparency", 0x03),
-                    ("Adaptive", 0x04),
-                ]
+                OPTIONS_WITH_OFF
             } else {
-                vec![
-                    ("Noise Cancellation", 0x02),
-                    ("Transparency", 0x03),
-                    ("Adaptive", 0x04),
-                ]
+                OPTIONS_NO_OFF
             };
             let selected = self
                 .listening_mode
                 .and_then(|mode| options.iter().position(|&(_, val)| val == mode))
-                .unwrap_or(0);
-            let options_clone = options.clone();
+                .unwrap_or(usize::MAX);
             items.push(
                 RadioGroup {
                     selected,
                     select: Box::new(move |this: &mut Self, current| {
                         if let Some(tx) = &this.command_tx {
-                            let value = options_clone
-                                .get(current)
-                                .map(|&(_, val)| val)
-                                .unwrap_or(0x02);
-                            let _ =
-                                tx.send((ControlCommandIdentifiers::ListeningMode, vec![value]));
+                            let Some(&(_, value)) = options.get(current) else {
+                                log::warn!(
+                                    "Tray received out-of-range listening mode index {}",
+                                    current
+                                );
+                                return;
+                            };
+                            match tx.send((ControlCommandIdentifiers::ListeningMode, vec![value])) {
+                                Ok(()) => {
+                                    this.listening_mode = Some(value);
+                                }
+                                Err(e) => {
+                                    log::warn!("Tray failed to send ListeningMode command: {}", e);
+                                }
+                            }
                         }
                     }),
                     options: options
-                        .into_iter()
-                        .map(|(label, _)| RadioItem {
+                        .iter()
+                        .map(|&(label, _)| RadioItem {
                             label: label.into(),
                             ..Default::default()
                         })
@@ -208,14 +237,19 @@ impl ksni::Tray for MyTray {
                         {
                             let new_state = !is_enabled;
                             let value = if new_state { 0x01 } else { 0x02 };
-                            if tx
-                                .send((
-                                    ControlCommandIdentifiers::ConversationDetectConfig,
-                                    vec![value],
-                                ))
-                                .is_ok()
-                            {
-                                this.conversation_detect_enabled = Some(new_state);
+                            match tx.send((
+                                ControlCommandIdentifiers::ConversationDetectConfig,
+                                vec![value],
+                            )) {
+                                Ok(()) => {
+                                    this.conversation_detect_enabled = Some(new_state);
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Tray failed to send ConversationDetectConfig: {}",
+                                        e
+                                    );
+                                }
                             }
                         }
                     }),
@@ -235,8 +269,13 @@ impl ksni::Tray for MyTray {
                     activate: Box::new(|this: &mut Self| {
                         if let Some(tx) = &this.mic_toggle_tx {
                             let new_state = !this.mic_stream_enabled;
-                            if tx.send(new_state).is_ok() {
-                                this.mic_stream_enabled = new_state;
+                            match tx.send(new_state) {
+                                Ok(()) => {
+                                    this.mic_stream_enabled = new_state;
+                                }
+                                Err(e) => {
+                                    log::warn!("Tray failed to send mic stream toggle: {}", e);
+                                }
                             }
                         }
                     }),
@@ -253,7 +292,9 @@ impl ksni::Tray for MyTray {
                 icon_name: "application-exit".into(),
                 activate: Box::new(|this: &mut Self| {
                     if let Some(tx) = &this.ui_tx {
-                        let _ = tx.send(BluetoothUIMessage::Quit);
+                        if let Err(e) = tx.send(BluetoothUIMessage::Quit) {
+                            log::warn!("Tray failed to send Quit: {}", e);
+                        }
                     } else {
                         log::warn!("Tray quit requested but UI channel is unavailable");
                     }
@@ -277,13 +318,18 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
     static ICON_CACHE: OnceLock<Mutex<Option<CachedIcon>>> = OnceLock::new();
 
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_text, cached_mode, cached_charging, cached_icon)) = guard.as_ref()
-        && cached_text == text
-        && *cached_mode == text_mode
-        && *cached_charging == charging
     {
-        return cached_icon.clone();
+        let guard = cache.lock().unwrap_or_else(|e| {
+            log::warn!("Tray icon cache mutex poisoned; recovering");
+            e.into_inner()
+        });
+        if let Some((cached_text, cached_mode, cached_charging, cached_icon)) = guard.as_ref()
+            && cached_text == text
+            && *cached_mode == text_mode
+            && *cached_charging == charging
+        {
+            return cached_icon.clone();
+        }
     }
 
     let width = 64;
@@ -293,7 +339,13 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
 
     let font_opt = FONT.get_or_init(|| {
         let font_data = include_bytes!("../../../assets/font/DejaVuSans.ttf");
-        FontRef::try_from_slice(font_data).ok()
+        match FontRef::try_from_slice(font_data) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                log::error!("Failed to parse embedded DejaVuSans.ttf: {}", e);
+                None
+            }
+        }
     });
     let Some(font) = font_opt.as_ref() else {
         return Icon {
@@ -345,12 +397,26 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
                 .chars()
                 .map(|c| scaled_font.h_advance(font.glyph_id(c)))
                 .sum();
-            let x = ((width as f32 - symbol_width) / 2.0).max(0.0) as i32;
-            let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
+            let x = ((width as f32 - symbol_width) / 2.0).max(0.0).round() as i32;
+            let y = ((height as f32 - scale.y) / 2.0).max(0.0).round() as i32;
             draw_text_mut(&mut img, color, x, y, scale, font, symbol);
         }
     } else {
-        let scale = PxScale::from(46.0);
+        const BASE_TEXT_SCALE: f32 = 46.0;
+        const HORIZONTAL_PADDING: f32 = 10.0;
+        let base_scale = PxScale::from(BASE_TEXT_SCALE);
+        let base_scaled = font.as_scaled(base_scale);
+        let raw_width: f32 = text
+            .chars()
+            .map(|c| base_scaled.h_advance(font.glyph_id(c)))
+            .sum();
+        let scale = PxScale::from(fitted_text_scale(
+            raw_width,
+            BASE_TEXT_SCALE,
+            width as f32,
+            HORIZONTAL_PADDING,
+        ));
+        let outline_color = Rgba([0u8, 0u8, 0u8, 190u8]);
         let color = if charging {
             Rgba([53u8, 132u8, 228u8, 255u8]) // Adwaita Blue #3584e4
         } else {
@@ -362,18 +428,23 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
             .chars()
             .map(|c| scaled_font.h_advance(font.glyph_id(c)))
             .sum();
-        let x = ((width as f32 - text_width) / 2.0).max(0.0) as i32;
-        let y = ((height as f32 - scale.y) / 2.0).max(0.0) as i32;
+        let x = ((width as f32 - text_width) / 2.0).max(0.0).round() as i32;
+        let y = ((height as f32 - scale.y) / 2.0).max(0.0).round() as i32;
 
+        // Draw a compact rounded dark outline so text stays readable on both light and dark panels.
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                if (dx != 0 || dy != 0) && dx * dx + dy * dy <= 4 {
+                    draw_text_mut(&mut img, outline_color, x + dx, y + dy, scale, font, text);
+                }
+            }
+        }
         draw_text_mut(&mut img, color, x, y, scale, font, text);
     }
 
-    let mut data = Vec::with_capacity((width * height * 4) as usize);
-    for pixel in img.pixels() {
-        data.push(pixel[3]);
-        data.push(pixel[0]);
-        data.push(pixel[1]);
-        data.push(pixel[2]);
+    let mut data = img.into_raw();
+    for px in data.as_chunks_mut::<4>().0 {
+        px.rotate_right(1);
     }
 
     let icon = Icon {
@@ -381,8 +452,99 @@ fn generate_icon(text: &str, text_mode: bool, charging: bool) -> Icon {
         height: height as i32,
         data,
     };
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((text.to_string(), text_mode, charging, icon.clone()));
-    }
+    let mut guard = cache.lock().unwrap_or_else(|e| {
+        log::warn!("Tray icon cache mutex poisoned; recovering");
+        e.into_inner()
+    });
+    *guard = Some((text.to_string(), text_mode, charging, icon.clone()));
     icon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_glyph::{FontRef, PxScale};
+
+    #[test]
+    fn battery_display_level_picks_lowest_connected_component() {
+        assert_eq!(
+            battery_display_level(
+                Some(80),
+                Some(BatteryStatus::NotCharging),
+                Some(10),
+                Some(BatteryStatus::NotCharging),
+                Some(20),
+                Some(BatteryStatus::NotCharging),
+            ),
+            Some(80)
+        );
+        assert_eq!(
+            battery_display_level(
+                Some(80),
+                Some(BatteryStatus::Disconnected),
+                Some(10),
+                Some(BatteryStatus::NotCharging),
+                Some(20),
+                Some(BatteryStatus::NotCharging),
+            ),
+            None
+        );
+        assert_eq!(
+            battery_display_level(
+                None,
+                None,
+                Some(75),
+                Some(BatteryStatus::NotCharging),
+                Some(42),
+                Some(BatteryStatus::NotCharging),
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            battery_display_level(
+                None,
+                None,
+                Some(15),
+                Some(BatteryStatus::Disconnected),
+                Some(60),
+                Some(BatteryStatus::Charging),
+            ),
+            Some(60)
+        );
+        assert_eq!(
+            battery_display_level(
+                None,
+                None,
+                Some(15),
+                Some(BatteryStatus::Disconnected),
+                Some(60),
+                Some(BatteryStatus::Disconnected),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fitted_text_scale_shrinks_100_to_fit_64px_canvas() {
+        assert_eq!(fitted_text_scale(30.0, 46.0, 64.0, 6.0), 46.0);
+        let scaled = fitted_text_scale(87.8, 46.0, 64.0, 6.0);
+        assert!(scaled < 46.0);
+
+        let font_data = include_bytes!("../../../assets/font/DejaVuSans.ttf");
+        let font = FontRef::try_from_slice(font_data).expect("embedded font parses");
+        let base = font.as_scaled(PxScale::from(46.0));
+        let raw_100: f32 = "100"
+            .chars()
+            .map(|c| base.h_advance(font.glyph_id(c)))
+            .sum();
+        assert!(raw_100 > 64.0);
+
+        let fit_scale = fitted_text_scale(raw_100, 46.0, 64.0, 10.0);
+        let fitted = font.as_scaled(PxScale::from(fit_scale));
+        let fitted_100: f32 = "100"
+            .chars()
+            .map(|c| fitted.h_advance(font.glyph_id(c)))
+            .sum();
+        assert!(fitted_100 <= 54.5, "fitted width was {}", fitted_100);
+    }
 }

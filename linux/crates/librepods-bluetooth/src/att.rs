@@ -12,11 +12,13 @@ const PSM_ATT: u16 = 0x001F;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+const OPCODE_ERROR_RESPONSE: u8 = 0x01;
 #[allow(dead_code)]
 const OPCODE_READ_REQUEST: u8 = 0x0A;
+const OPCODE_READ_RESPONSE: u8 = 0x0B;
 const OPCODE_WRITE_REQUEST: u8 = 0x12;
-const OPCODE_HANDLE_VALUE_NTF: u8 = 0x1B;
 const OPCODE_WRITE_RESPONSE: u8 = 0x13;
+const OPCODE_HANDLE_VALUE_NTF: u8 = 0x1B;
 const RESPONSE_TIMEOUT: u64 = 5000;
 
 #[allow(dead_code)]
@@ -71,11 +73,14 @@ impl ATTManagerState {
     }
 }
 
+type AttResponse = (u8, Vec<u8>);
+
 #[derive(Clone)]
 pub struct ATTManager {
     state: Arc<Mutex<ATTManagerState>>,
-    response_rx: Arc<Mutex<mpsc::UnboundedReceiver<Vec<u8>>>>,
-    response_tx: mpsc::UnboundedSender<Vec<u8>>,
+    request_lock: Arc<Mutex<()>>,
+    response_rx: Arc<Mutex<mpsc::UnboundedReceiver<AttResponse>>>,
+    response_tx: mpsc::UnboundedSender<AttResponse>,
     tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
@@ -84,6 +89,7 @@ impl ATTManager {
         let (tx, rx) = mpsc::unbounded_channel();
         ATTManager {
             state: Arc::new(Mutex::new(ATTManagerState::new())),
+            request_lock: Arc::new(Mutex::new(())),
             response_rx: Arc::new(Mutex::new(rx)),
             response_tx: tx,
             tasks: Arc::new(Mutex::new(JoinSet::new())),
@@ -150,12 +156,20 @@ impl ATTManager {
             s.sender = Some(tx);
         }
 
-        let manager_clone = self.clone();
+        let state_arc = self.state.clone();
+        let response_tx = self.response_tx.clone();
         let mut tasks = self.tasks.lock().await;
-        tasks.spawn(recv_thread(manager_clone, seq_packet.clone()));
+        tasks.abort_all();
+        tasks.spawn(recv_thread(state_arc, response_tx, seq_packet.clone()));
         tasks.spawn(send_thread(rx, seq_packet));
 
         Ok(())
+    }
+
+    pub async fn disconnect(&self) {
+        self.tasks.lock().await.abort_all();
+        let mut state = self.state.lock().await;
+        state.sender = None;
     }
 
     pub async fn register_listener(&self, handle: ATTHandles, tx: mpsc::UnboundedSender<Vec<u8>>) {
@@ -174,8 +188,7 @@ impl ATTManager {
         let lsb = (handle as u16 & 0xFF) as u8;
         let msb = ((handle as u16 >> 8) & 0xFF) as u8;
         let pdu = vec![OPCODE_READ_REQUEST, lsb, msb];
-        self.send_packet(&pdu).await?;
-        self.read_response().await
+        self.request(&pdu, OPCODE_READ_RESPONSE).await
     }
 
     pub async fn write(&self, handle: ATTHandles, value: &[u8]) -> Result<()> {
@@ -183,8 +196,7 @@ impl ATTManager {
         let msb = ((handle as u16 >> 8) & 0xFF) as u8;
         let mut pdu = vec![OPCODE_WRITE_REQUEST, lsb, msb];
         pdu.extend_from_slice(value);
-        self.send_packet(&pdu).await?;
-        self.read_response().await?;
+        self.request(&pdu, OPCODE_WRITE_RESPONSE).await?;
         Ok(())
     }
 
@@ -194,9 +206,19 @@ impl ATTManager {
         let msb = ((handle as u16 >> 8) & 0xFF) as u8;
         let mut pdu = vec![OPCODE_WRITE_REQUEST, lsb, msb];
         pdu.extend_from_slice(value);
-        self.send_packet(&pdu).await?;
-        self.read_response().await?;
+        self.request(&pdu, OPCODE_WRITE_RESPONSE).await?;
         Ok(())
+    }
+
+    async fn request(&self, pdu: &[u8], expected_opcode: u8) -> Result<Vec<u8>> {
+        let _req_guard = self.request_lock.lock().await;
+        // Drain any stale responses left over from an earlier timed-out request.
+        {
+            let mut rx = self.response_rx.lock().await;
+            while rx.try_recv().is_ok() {}
+        }
+        self.send_packet(pdu).await?;
+        self.read_response(expected_opcode).await
     }
 
     async fn send_packet(&self, data: &[u8]) -> Result<()> {
@@ -221,19 +243,38 @@ impl ATTManager {
         }
     }
 
-    async fn read_response(&self) -> Result<Vec<u8>> {
-        debug!("Waiting for response...");
+    async fn read_response(&self, expected_opcode: u8) -> Result<Vec<u8>> {
+        debug!(
+            "Waiting for ATT response opcode {:#04X}...",
+            expected_opcode
+        );
         let mut rx = self.response_rx.lock().await;
-        match tokio::time::timeout(Duration::from_millis(RESPONSE_TIMEOUT), rx.recv()).await {
-            Ok(Some(resp)) => Ok(resp),
-            Ok(None) => Err(Error::from(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Response channel closed",
-            ))),
-            Err(_) => Err(Error::from(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Response timeout",
-            ))),
+        let deadline = tokio::time::sleep(Duration::from_millis(RESPONSE_TIMEOUT));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    return Err(Error::from(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Response timeout",
+                    )));
+                }
+                msg = rx.recv() => {
+                    let Some((opcode, payload)) = msg else {
+                        return Err(Error::from(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "Response channel closed",
+                        )));
+                    };
+                    if let Some(result) = parse_att_response(opcode, payload, expected_opcode) {
+                        return result;
+                    }
+                    debug!(
+                        "Ignoring unexpected ATT response opcode {:#04X} while waiting for {:#04X}",
+                        opcode, expected_opcode
+                    );
+                }
+            }
         }
     }
 }
@@ -244,7 +285,33 @@ impl Default for ATTManager {
     }
 }
 
-async fn recv_thread(manager: ATTManager, sp: Arc<SeqPacket>) {
+fn parse_att_response(
+    opcode: u8,
+    payload: Vec<u8>,
+    expected_opcode: u8,
+) -> Option<Result<Vec<u8>>> {
+    if opcode == OPCODE_ERROR_RESPONSE {
+        let err_msg = if payload.len() >= 4 {
+            let req_op = payload[0];
+            let handle = u16::from_le_bytes([payload[1], payload[2]]);
+            let code = payload[3];
+            format!("ATT error response: req={req_op:#04X} handle={handle:#06X} code={code:#04X}")
+        } else {
+            format!("ATT error response: {}", hex::encode(&payload))
+        };
+        return Some(Err(Error::from(std::io::Error::other(err_msg))));
+    }
+    if opcode == expected_opcode {
+        return Some(Ok(payload));
+    }
+    None
+}
+
+async fn recv_thread(
+    state_arc: Arc<Mutex<ATTManagerState>>,
+    response_tx: mpsc::UnboundedSender<AttResponse>,
+    sp: Arc<SeqPacket>,
+) {
     let mut buf = vec![0u8; 1024];
     loop {
         match sp.recv(&mut buf).await {
@@ -266,17 +333,14 @@ async fn recv_thread(manager: ATTManager, sp: Arc<SeqPacket>) {
                     }
                     let handle = (data[1] as u16) | ((data[2] as u16) << 8);
                     let value = data[3..].to_vec();
-                    let state = manager.state.lock().await;
+                    let state = state_arc.lock().await;
                     if let Some(listeners) = state.listeners.get(&handle) {
                         for listener in listeners {
                             let _ = listener.send(value.clone());
                         }
                     }
-                } else if data[0] == OPCODE_WRITE_RESPONSE {
-                    let _ = manager.response_tx.send(vec![]);
                 } else {
-                    // Response
-                    let _ = manager.response_tx.send(data[1..].to_vec());
+                    let _ = response_tx.send((data[0], data[1..].to_vec()));
                 }
             }
             Err(e) => {
@@ -285,7 +349,7 @@ async fn recv_thread(manager: ATTManager, sp: Arc<SeqPacket>) {
             }
         }
     }
-    let mut state = manager.state.lock().await;
+    let mut state = state_arc.lock().await;
     state.sender = None;
 }
 
@@ -312,5 +376,31 @@ mod tests {
         );
         assert!(ATTCCCDHandles::try_from(ATTHandles::NothingEverything).is_err());
         assert!(ATTCCCDHandles::try_from(ATTHandles::NothingEverythingRead).is_err());
+    }
+
+    #[test]
+    fn parse_att_response_validates_opcode_and_errors() {
+        assert_eq!(
+            parse_att_response(OPCODE_WRITE_RESPONSE, vec![], OPCODE_WRITE_RESPONSE)
+                .unwrap()
+                .unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            parse_att_response(OPCODE_READ_RESPONSE, vec![1, 2, 3], OPCODE_READ_RESPONSE)
+                .unwrap()
+                .unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(parse_att_response(OPCODE_WRITE_RESPONSE, vec![], OPCODE_READ_RESPONSE).is_none());
+        assert!(
+            parse_att_response(
+                OPCODE_ERROR_RESPONSE,
+                vec![OPCODE_WRITE_REQUEST, 0x18, 0x00, 0x03],
+                OPCODE_WRITE_RESPONSE,
+            )
+            .unwrap()
+            .is_err()
+        );
     }
 }

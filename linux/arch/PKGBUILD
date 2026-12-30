@@ -15,7 +15,8 @@ depends=(
   'gtk4'
   'libadwaita'
   'libfdk-aac'
-  'libpulse'
+  'pipewire'
+  'wireplumber'
 )
 makedepends=(
   'cargo'
@@ -24,7 +25,6 @@ makedepends=(
 )
 optdepends=(
   'bluez-utils: Bluetooth configuration and debugging tools'
-  'wireplumber: dummy AVRCP player for media controls on PipeWire'
 )
 provides=("${_pkgname}")
 conflicts=("${_pkgname}")

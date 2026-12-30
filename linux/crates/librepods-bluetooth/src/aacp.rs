@@ -4,9 +4,8 @@ use bluer::{
 };
 use librepods_core::models::{AirPodsInformation, DeviceData, DeviceInformation, DeviceType};
 pub use librepods_core::protocol_types::*;
-use librepods_core::settings::{get_devices_path, load_devices_map};
+use librepods_core::settings::{load_devices_map, save_devices_map};
 use log::{debug, error, info};
-use serde_json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,16 +162,26 @@ impl AACPManager {
 
         let (tx, rx) = mpsc::channel(128);
 
-        let manager_clone = self.clone();
+        let state_clone = self.state.clone();
         {
             let mut state = self.state.lock().await;
             state.sender = Some(tx);
         }
 
         let mut tasks = self.tasks.lock().await;
-        tasks.spawn(recv_thread(manager_clone, seq_packet.clone()));
+        tasks.abort_all();
+        tasks.spawn(recv_thread(state_clone, seq_packet.clone()));
         tasks.spawn(send_thread(rx, seq_packet));
         Ok(())
+    }
+
+    pub async fn disconnect(&self) {
+        self.tasks.lock().await.abort_all();
+        let mut state = self.state.lock().await;
+        state.sender = None;
+        state.owns = false;
+        state.connected_devices.clear();
+        state.control_command_status_list.clear();
     }
 
     async fn send_packet(&self, data: Vec<u8>) -> Result<()> {
@@ -214,6 +223,12 @@ impl AACPManager {
         state.mic_tx = tx;
     }
 
+    pub fn try_clear_mic_channel(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.mic_tx = None;
+        }
+    }
+
     pub async fn subscribe_to_control_command(
         &self,
         identifier: ControlCommandIdentifiers,
@@ -236,6 +251,10 @@ impl AACPManager {
     }
 
     pub async fn receive_packet(&self, packet: &[u8]) {
+        Self::receive_packet_with_state(&self.state, packet).await;
+    }
+
+    async fn receive_packet_with_state(state_arc: &Arc<Mutex<AACPManagerState>>, packet: &[u8]) {
         if !packet.starts_with(&HEADER_BYTES) {
             debug!(
                 "Received packet does not start with expected header: {}",
@@ -295,7 +314,7 @@ impl AACPManager {
                         },
                     });
                 }
-                let mut state = self.state.lock().await;
+                let mut state = state_arc.lock().await;
                 state.battery_info = batteries.clone();
                 if let Some(ref tx) = state.event_tx {
                     let _ = tx.send(AACPEvent::BatteryInfo(batteries));
@@ -321,7 +340,7 @@ impl AACPManager {
                         identifier,
                         value: value.clone(),
                     };
-                    let mut state = self.state.lock().await;
+                    let mut state = state_arc.lock().await;
                     if let Some(existing) = state
                         .control_command_status_list
                         .iter_mut()
@@ -382,7 +401,7 @@ impl AACPManager {
                         EarDetectionStatus::OutOfEar
                     }
                 });
-                let mut state = self.state.lock().await;
+                let mut state = state_arc.lock().await;
                 state.old_ear_detection_status = state.ear_detection_status.clone();
                 state.ear_detection_status = statuses.clone();
 
@@ -404,7 +423,7 @@ impl AACPManager {
             opcodes::CONVERSATION_AWARENESS => {
                 if packet.len() == 10 {
                     let status = packet[9];
-                    let mut state = self.state.lock().await;
+                    let mut state = state_arc.lock().await;
                     state.conversational_awareness_status = status;
                     if let Some(ref tx) = state.event_tx {
                         let _ = tx.send(AACPEvent::ConversationalAwareness(status));
@@ -469,36 +488,32 @@ impl AACPManager {
                         enc_key: "".to_string(),
                     },
                 };
-                let (json, event_tx) = {
-                    let mut state = self.state.lock().await;
-                    if let Some(mac) = state.airpods_mac {
+                let (info, device_entry, event_tx) = {
+                    let mut state = state_arc.lock().await;
+                    let info = merge_airpods_information(&mut state, info);
+                    let device_entry = state.airpods_mac.and_then(|mac| {
                         let mac_str = mac.to_string();
-                        let device_data =
-                            state.devices.entry(mac_str.clone()).or_insert(DeviceData {
-                                name: info.name.clone(),
-                                type_: DeviceType::AirPods,
-                                information: None,
-                            });
-                        if !info.name.is_empty() {
-                            device_data.name = info.name.clone();
-                        }
-                        device_data.information =
-                            Some(DeviceInformation::AirPods(Box::new(info.clone())));
-                    }
-                    let json = match serde_json::to_string_pretty(&state.devices) {
-                        Ok(j) => j,
-                        Err(e) => {
-                            error!("Failed to serialize devices: {}", e);
-                            return;
-                        }
-                    };
-                    (json, state.event_tx.clone())
+                        state.devices.get(&mac_str).cloned().map(|d| (mac_str, d))
+                    });
+                    (info, device_entry, state.event_tx.clone())
                 };
-                save_devices_json_async(json).await;
+                if let Some((mac_str, data)) = device_entry {
+                    save_device_entry_async(mac_str, data).await;
+                }
                 if let Some(event_tx) = event_tx {
                     let _ = event_tx.send(AACPEvent::InformationUpdated);
                 }
-                info!("Received Information: {:?}", info);
+                info!(
+                    "Received Information: name={} model={} serial={} v1={} v2={} v3={} (irk_len={}, enc_key_len={})",
+                    info.name,
+                    info.model_number,
+                    info.serial_number,
+                    info.version1,
+                    info.version2,
+                    info.version3,
+                    info.le_keys.irk.len(),
+                    info.le_keys.enc_key.len()
+                );
             }
 
             opcodes::PROXIMITY_KEYS_RSP => {
@@ -511,10 +526,14 @@ impl AACPManager {
                 }
                 let key_count = payload[2] as usize;
                 debug!("Proximity Keys Response contains {} keys.", key_count);
-                let mut offset = 3;
+                let mut offset: usize = 3;
                 let mut keys = Vec::new();
                 for _ in 0..key_count {
-                    if offset + 3 >= payload.len() {
+                    let Some(header_end) = offset.checked_add(4) else {
+                        error!("Proximity Keys Response offset overflow");
+                        return;
+                    };
+                    if header_end > payload.len() {
                         error!(
                             "Proximity Keys Response packet too short while parsing keys: {}",
                             hex::encode(payload)
@@ -523,17 +542,21 @@ impl AACPManager {
                     }
                     let key_type = payload[offset];
                     let key_length = payload[offset + 2] as usize;
-                    offset += 4;
-                    if offset + key_length > payload.len() {
+                    offset = header_end;
+                    let Some(key_end) = offset.checked_add(key_length) else {
+                        error!("Proximity Keys Response key length overflow");
+                        return;
+                    };
+                    if key_end > payload.len() {
                         error!(
                             "Proximity Keys Response packet too short for key data: {}",
                             hex::encode(payload)
                         );
                         return;
                     }
-                    let key_data = payload[offset..offset + key_length].to_vec();
+                    let key_data = payload[offset..key_end].to_vec();
                     keys.push((key_type, key_data));
-                    offset += key_length;
+                    offset = key_end;
                 }
                 info!(
                     "Received Proximity Keys Response: {:?}",
@@ -541,8 +564,8 @@ impl AACPManager {
                         .map(|(kt, kd)| (kt, kd.len()))
                         .collect::<Vec<_>>()
                 );
-                let json = {
-                    let mut state = self.state.lock().await;
+                let device_entry = {
+                    let mut state = state_arc.lock().await;
                     for (key_type, key_data) in &keys {
                         if let Some(kt) = ProximityKeyType::from_u8(*key_type)
                             && let Some(mac) = state.airpods_mac
@@ -580,15 +603,14 @@ impl AACPManager {
                             }
                         }
                     }
-                    match serde_json::to_string_pretty(&state.devices) {
-                        Ok(j) => j,
-                        Err(e) => {
-                            error!("Failed to serialize devices: {}", e);
-                            return;
-                        }
-                    }
+                    state.airpods_mac.and_then(|mac| {
+                        let mac_str = mac.to_string();
+                        state.devices.get(&mac_str).cloned().map(|d| (mac_str, d))
+                    })
                 };
-                save_devices_json_async(json).await;
+                if let Some((mac_str, data)) = device_entry {
+                    save_device_entry_async(mac_str, data).await;
+                }
             }
             opcodes::STEM_PRESS => {
                 if payload.len() < 4 {
@@ -599,7 +621,7 @@ impl AACPManager {
                 let bud_type = StemPressBudType::from_u8(payload[3]);
                 if let (Some(press), Some(bud)) = (press_type, bud_type) {
                     info!("Received Stem Press: {:?} on {:?}", press, bud);
-                    let state = self.state.lock().await;
+                    let state = state_arc.lock().await;
                     if let Some(ref tx) = state.event_tx {
                         let _ = tx.send(AACPEvent::StemPress(press, bud));
                     }
@@ -617,11 +639,19 @@ impl AACPManager {
                     return;
                 }
                 // Deliver synchronously on the reader task without blocking; drop frames if the decoder lags.
-                let state = self.state.lock().await;
+                let mut state = state_arc.lock().await;
                 if let Some(ref tx) = state.mic_tx {
                     for frame in frames {
-                        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame) {
-                            debug!("Dropping AAC-ELD mic frame because decoder queue is full");
+                        match tx.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                debug!("Dropping AAC-ELD mic frame because decoder queue is full");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                debug!("Clearing closed AAC-ELD mic channel");
+                                state.mic_tx = None;
+                                break;
+                            }
                         }
                     }
                 }
@@ -637,7 +667,7 @@ impl AACPManager {
                 );
                 let typ = AudioSourceType::from_u8(payload[8]).unwrap_or(AudioSourceType::None);
                 let audio_source = AudioSource { mac, r#type: typ };
-                let mut state = self.state.lock().await;
+                let mut state = state_arc.lock().await;
                 state.audio_source = Some(audio_source.clone());
                 if let Some(ref tx) = state.event_tx {
                     let _ = tx.send(AACPEvent::AudioSource(audio_source));
@@ -680,7 +710,7 @@ impl AACPManager {
                         r#type: None,
                     });
                 }
-                let mut state = self.state.lock().await;
+                let mut state = state_arc.lock().await;
                 state.old_connected_devices = state.connected_devices.clone();
                 state.connected_devices = devices.clone();
                 if let Some(ref tx) = state.event_tx {
@@ -703,7 +733,7 @@ impl AACPManager {
                 info!("Received Smart Routing Response: {}", packet_string);
                 if packet_string.contains("SetOwnershipToFalse") {
                     info!("Received OwnershipToFalse request");
-                    if let Some(ref tx) = self.state.lock().await.event_tx {
+                    if let Some(ref tx) = state_arc.lock().await.event_tx {
                         let _ = tx.send(AACPEvent::OwnershipToFalseRequest);
                     }
                 }
@@ -1028,16 +1058,17 @@ impl Default for AACPManager {
     }
 }
 
-async fn save_devices_json_async(json: String) {
-    let path = get_devices_path();
-    if let Some(parent) = path.parent()
-        && let Err(e) = tokio::fs::create_dir_all(parent).await
+async fn save_device_entry_async(mac_str: String, data: DeviceData) {
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        // Merge into the live on-disk map and write atomically so concurrent Nothing/AirPods
+        // updates do not clobber one another.
+        let mut devices = load_devices_map();
+        devices.insert(mac_str, data);
+        save_devices_map(&devices);
+    })
+    .await
     {
-        error!("Failed to create directory for devices: {}", e);
-        return;
-    }
-    if let Err(e) = tokio::fs::write(&path, json).await {
-        error!("Failed to save devices: {}", e);
+        error!("Failed to run async device save task: {}", e);
     }
 }
 
@@ -1061,7 +1092,34 @@ fn parse_mac_reversed(mac: &str) -> Result<[u8; 6]> {
     Ok(out)
 }
 
-async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
+fn merge_airpods_information(
+    state: &mut AACPManagerState,
+    mut info: AirPodsInformation,
+) -> AirPodsInformation {
+    if let Some(mac) = state.airpods_mac {
+        let mac_str = mac.to_string();
+        let device_data = state.devices.entry(mac_str).or_insert(DeviceData {
+            name: info.name.clone(),
+            type_: DeviceType::AirPods,
+            information: None,
+        });
+        if let Some(DeviceInformation::AirPods(existing)) = &device_data.information {
+            if info.le_keys.irk.is_empty() {
+                info.le_keys.irk = existing.le_keys.irk.clone();
+            }
+            if info.le_keys.enc_key.is_empty() {
+                info.le_keys.enc_key = existing.le_keys.enc_key.clone();
+            }
+        }
+        if !info.name.is_empty() {
+            device_data.name = info.name.clone();
+        }
+        device_data.information = Some(DeviceInformation::AirPods(Box::new(info.clone())));
+    }
+    info
+}
+
+async fn recv_thread(state: Arc<Mutex<AACPManagerState>>, sp: Arc<SeqPacket>) {
     let mut buf = vec![0u8; 1024];
     loop {
         match sp.recv(&mut buf).await {
@@ -1071,24 +1129,31 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
             }
             Ok(n) => {
                 let data = &buf[..n];
-                debug!("Received {} bytes: {}", n, hex::encode(data));
-                manager.receive_packet(data).await;
+                if data.get(4) == Some(&opcodes::PROXIMITY_KEYS_RSP) {
+                    debug!(
+                        "Received {} bytes: opcode={:#04x} (redacted proximity keys)",
+                        n,
+                        opcodes::PROXIMITY_KEYS_RSP
+                    );
+                } else {
+                    debug!("Received {} bytes: {}", n, hex::encode(data));
+                }
+                AACPManager::receive_packet_with_state(&state, data).await;
             }
             Err(e) => {
                 debug!("Read error: {}", e);
-                info!(
-                    "We have probably disconnected, clearing state variables (owns=false, connected_devices=empty, control_command_status_list=empty)."
-                );
-                let mut state = manager.state.lock().await;
-                state.owns = false;
-                state.connected_devices.clear();
-                state.control_command_status_list.clear();
                 break;
             }
         }
     }
-    let mut state = manager.state.lock().await;
+    info!(
+        "Disconnected, clearing state variables (owns=false, connected_devices=empty, control_command_status_list=empty)."
+    );
+    let mut state = state.lock().await;
     state.sender = None;
+    state.owns = false;
+    state.connected_devices.clear();
+    state.control_command_status_list.clear();
 }
 
 async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
@@ -1385,5 +1450,61 @@ mod tests {
             parse_mac_reversed("D0:57:7E:D8:01:84").unwrap(),
             [0x84, 0x01, 0xD8, 0x7E, 0x57, 0xD0]
         );
+    }
+
+    #[test]
+    fn information_packet_preserves_existing_le_keys() {
+        let mut state = AACPManagerState::new();
+        let mac: Address = "AA:BB:CC:DD:EE:FF".parse().unwrap();
+        state.airpods_mac = Some(mac);
+        let initial = AirPodsInformation {
+            name: "AirPods".to_string(),
+            model_number: "A3048".to_string(),
+            manufacturer: "Apple".to_string(),
+            serial_number: "SER1".to_string(),
+            version1: "1.0".to_string(),
+            version2: "1.0".to_string(),
+            hardware_revision: "1.0".to_string(),
+            updater_identifier: "0".to_string(),
+            left_serial_number: "L1".to_string(),
+            right_serial_number: "R1".to_string(),
+            version3: "8.0".to_string(),
+            le_keys: AirPodsLEKeys {
+                irk: "00112233445566778899aabbccddeeff".to_string(),
+                enc_key: "ffeeddccbbaa99887766554433221100".to_string(),
+            },
+        };
+        state.devices.insert(
+            mac.to_string(),
+            DeviceData {
+                name: "AirPods".to_string(),
+                type_: DeviceType::AirPods,
+                information: Some(DeviceInformation::AirPods(Box::new(initial))),
+            },
+        );
+
+        let updated = AirPodsInformation {
+            name: "AirPods Renamed".to_string(),
+            model_number: "A3048".to_string(),
+            manufacturer: "Apple".to_string(),
+            serial_number: "SER1".to_string(),
+            version1: "1.0".to_string(),
+            version2: "1.0".to_string(),
+            hardware_revision: "1.0".to_string(),
+            updater_identifier: "0".to_string(),
+            left_serial_number: "L1".to_string(),
+            right_serial_number: "R1".to_string(),
+            version3: "8.1".to_string(),
+            le_keys: AirPodsLEKeys {
+                irk: String::new(),
+                enc_key: String::new(),
+            },
+        };
+        let merged = merge_airpods_information(&mut state, updated);
+        assert_eq!(merged.le_keys.irk, "00112233445566778899aabbccddeeff");
+        assert_eq!(merged.le_keys.enc_key, "ffeeddccbbaa99887766554433221100");
+        assert_eq!(merged.version3, "8.1");
+        let stored = state.devices.get(&mac.to_string()).unwrap();
+        assert_eq!(stored.name, "AirPods Renamed");
     }
 }

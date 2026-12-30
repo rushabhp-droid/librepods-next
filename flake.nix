@@ -42,14 +42,14 @@
             graphene
             gtk4
             libadwaita
-            libpulseaudio
             pango
             wayland
           ];
 
           runtimeBins = with pkgs; [
             bluez
-            pulseaudio
+            pipewire
+            wireplumber
           ];
 
           nativeBuildInputs = with pkgs; [

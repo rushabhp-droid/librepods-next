@@ -50,13 +50,11 @@ else
 fi
 
 echo
-echo "Audio & Media Controls:"
-using_pipewire=false
+echo "Audio & Media Controls (PipeWire):"
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet wireplumber 2>/dev/null; then
-    using_pipewire=true
     ok "wireplumber user service is active"
     wp_dir="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d"
-    if [[ -d "$wp_dir" ]] && grep -RqsE 'bluez5\.dummy-avrcp-player[[:space:]]*=[[:space:]]*true' "$wp_dir"; then
+    if [[ -d "$wp_dir" ]] && grep -RhsE 'bluez5\.dummy-avrcp-player[[:space:]]*=[[:space:]]*true' "$wp_dir" 2>/dev/null | grep -vqE '^[[:space:]]*(#|//)'; then
         ok "PipeWire dummy AVRCP player is enabled"
     else
         warn "bluez5.dummy-avrcp-player = true not found in ${wp_dir}"
@@ -66,22 +64,16 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet wi
         warn "mpris-proxy is running alongside wireplumber (recommended to disable mpris-proxy)"
     fi
 else
-    info "wireplumber user service not active (assuming PulseAudio or other audio stack)"
+    warn "wireplumber user service is not active (LibrePods requires PipeWire + WirePlumber)"
 fi
 
-if [[ "$using_pipewire" == false ]] && command -v systemctl >/dev/null 2>&1; then
-    if systemctl --user is-active --quiet mpris-proxy 2>/dev/null; then
-        ok "mpris-proxy user service is active"
+for cmd in pw-dump wpctl pw-loopback pw-cat; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+        ok "${cmd} found"
     else
-        warn "mpris-proxy is not active (stem play/pause/skip may not work on PulseAudio)"
+        warn "${cmd} not found (required for native PipeWire audio & virtual mic)"
     fi
-fi
-
-if command -v pactl >/dev/null 2>&1; then
-    ok "pactl found ($(pactl --version 2>/dev/null | head -n1))"
-else
-    warn "pactl not found"
-fi
+done
 
 echo
 echo "Tools & Environment:"

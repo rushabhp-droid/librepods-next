@@ -7,7 +7,7 @@
 }:
 let
   cfg = config.programs.librepods;
-  jsonFormat = pkgs.formats.json { };
+  tomlFormat = pkgs.formats.toml { };
   execCmd = lib.concatStringsSep " " (
     [ (lib.getExe cfg.package) ] ++ map lib.escapeShellArg cfg.extraArgs
   );
@@ -19,7 +19,7 @@ let
     ++ map lib.escapeShellArg cfg.extraArgs
   );
   settingsType = lib.types.submodule {
-    freeformType = jsonFormat.type;
+    freeformType = tomlFormat.type;
     options = {
       tray_text_mode = lib.mkOption {
         type = lib.types.bool;
@@ -35,7 +35,7 @@ let
     };
   };
   devicePrefType = lib.types.submodule {
-    freeformType = jsonFormat.type;
+    freeformType = tomlFormat.type;
     options = {
       autoConnect = lib.mkOption {
         type = lib.types.bool;
@@ -60,7 +60,7 @@ in
       type = lib.types.nullOr settingsType;
       default = null;
       description = ''
-        Declarative contents of `$XDG_CONFIG_HOME/librepods/app_settings.json`.
+        Declarative contents of `$XDG_CONFIG_HOME/librepods/app_settings.toml`.
         When left `null`, Home Manager does not manage the file so changes made
         in the LibrePods GUI remain writable.
       '';
@@ -77,7 +77,7 @@ in
       default = { };
       description = ''
         Per-device preferences keyed by Bluetooth MAC address, written to
-        `$XDG_CONFIG_HOME/librepods/preferences.json`.
+        `$XDG_CONFIG_HOME/librepods/preferences.toml`.
         When left empty, Home Manager does not manage the file.
       '';
       example = lib.literalExpression ''
@@ -113,12 +113,12 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
-    xdg.configFile."librepods/app_settings.json" = lib.mkIf (cfg.settings != null) {
-      source = jsonFormat.generate "librepods-app-settings.json" cfg.settings;
+    xdg.configFile."librepods/app_settings.toml" = lib.mkIf (cfg.settings != null) {
+      source = tomlFormat.generate "librepods-app-settings.toml" cfg.settings;
     };
 
-    xdg.configFile."librepods/preferences.json" = lib.mkIf (cfg.preferences != { }) {
-      source = jsonFormat.generate "librepods-preferences.json" cfg.preferences;
+    xdg.configFile."librepods/preferences.toml" = lib.mkIf (cfg.preferences != { }) {
+      source = tomlFormat.generate "librepods-preferences.toml" cfg.preferences;
     };
 
     xdg.configFile."autostart/me.rushabhp.librepods.desktop" = lib.mkIf cfg.autostart {

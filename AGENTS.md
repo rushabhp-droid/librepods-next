@@ -6,7 +6,7 @@ Guidance for AI coding agents working in this repository.
 
 - **Active branch:** `main` (the Rust + GTK4/`libadwaita` port replaced the legacy Qt6/QML `linux/` directory).
 - **Current Linux version:** `0.2.0` (bump with `just bump-version <ver>` in `linux/`, plus update `linux/crates/*/Cargo.toml` and `linux/Cargo.lock`).
-- **Primary target:** `linux/` (Rust + GTK4 + `libadwaita` + Tokio + BlueZ/`bluer` + PulseAudio + `ksni` system tray).
+- **Primary target:** `linux/` (Rust + GTK4 + `libadwaita` + Tokio + BlueZ/`bluer` + native PipeWire/WirePlumber + `ksni` system tray; **PipeWire-only**, no PulseAudio).
 - **Do not modify** `android/` unless explicitly asked. Treat `android/`, `docs/`, and `AAP Definitions.md` as read-only protocol and feature references.
 - **Do not ever update** the sponsorship links of the original creator (e.g., `FUNDING.yml`, `https://github.com/sponsors/kavishdevar` in `android/app/src/main/java/me/kavishdevar/librepods/billing/FOSSBillingProvider.kt`).
 
@@ -20,14 +20,14 @@ Guidance for AI coding agents working in this repository.
 | `linux/src/devices/nothing.rs` | `NothingDevice` lifecycle (bounds-checked firmware/serial parsing, merges into live `load_devices_map()`) |
 | `linux/crates/librepods-core/` | Pure domain types & persistence: `autostart.rs` (XDG `.desktop` autostart), `crypto.rs` (BLE `ah()` helper), `models.rs` (device metadata, typed enums, capabilities, state), `protocol_types.rs` (AACP opcodes, battery, control types, `LeBatteryUpdate`), `settings.rs` (XDG paths, `AppSettings`) |
 | `linux/crates/librepods-bluetooth/` | BlueZ/L2CAP/ATT/LE backend: `aacp.rs` (L2CAP PSM `0x1001`, `AACPManager`, `connect() -> Result<()>`, bounded mic sender, async device save), `att.rs` (`ATTManager`, `TryFrom<ATTHandles>` for `ATTCCCDHandles`), `discovery.rs` (`const AIRPODS_SERVICE_UUID`), `le.rs` (BLE proximity monitor), `managers.rs` (`DeviceManagers` with `aacp()`/`att()` getters) |
-| `linux/crates/librepods-media/` | MPRIS / PulseAudio integration: `controller.rs` (`MediaController`: ear detection pause/resume, CA ducking, stem track controls, blocking `mainloop.iterate(true)`), `mic.rs` (`EldDecoder` via `libfdk-aac`, `VirtualMic` with reusable `pcm_bytes` buffer, bounded `MicStreamController` for `0x58` AAC-ELD 48 kHz mono mic stream) |
+| `linux/crates/librepods-media/` | MPRIS / native PipeWire integration: `controller.rs` (`MediaController`: ear detection pause/resume, CA ducking, stem track controls, `pw-dump`/`wpctl` helpers), `mic.rs` (`EldDecoder` via `libfdk-aac`, `VirtualMic` via `pw-loopback` + `pw-cat` with reusable `pcm_bytes` buffer, bounded `MicStreamController` for `0x58` AAC-ELD 48 kHz mono mic stream) |
 | `linux/crates/librepods-ui/` | Native GTK4 + `libadwaita` UI & tray: `window.rs` (`adw::Application`, rail, Settings w/ Tray & Startup & Launch at Login, Add Device), `style.rs` (`apply_styles()` using `adw::ColorScheme::Default` + layout CSS), `components.rs`, `airpods.rs`, `nothing.rs`, `tray.rs` (`ksni`), `messages.rs` (`BluetoothUIMessage`) |
 | `linux/imgs/` | Screenshots used in `linux/README.md` |
 | `linux/Justfile` | AppImage packaging, version bumping, and vendored source tarball creation |
 | `linux/flatpak/` | Flatpak manifest and metainfo |
 | `linux/arch/PKGBUILD` | Arch Linux package build script (`librepods-git`) |
 | `linux/README.md` | Linux (Rust + GTK4/`libadwaita`) setup, Nix/Flatpak/Arch/AppImage packaging, and troubleshooting guide |
-| `flake.nix`, `default.nix`, `shell.nix`, `nix/` | Nix flake (wraps `bluez` & `pulseaudio` in `PATH`), overlay, NixOS module (`services.librepods`), Home Manager module (`programs.librepods`), and dev shell |
+| `flake.nix`, `default.nix`, `shell.nix`, `nix/` | Nix flake (wraps `bluez`, `pipewire`, & `wireplumber` in `PATH`), overlay, NixOS module (`services.librepods`), Home Manager module (`programs.librepods`), and dev shell |
 | `.github/workflows/ci-linux.yml` | CI workflow for `main` and `linux-v*` tags (watches `linux/**`, `nix/**`, `flake.nix`) |
 | `docs/control_commands.md`, `AAP Definitions.md` | Protocol documentation |
 
@@ -45,7 +45,7 @@ cargo fmt --all --manifest-path linux/Cargo.toml -- --check
 
 If working offline (e.g. sandboxed environment), add `--offline` after dependencies are fetched.
 
-System development libraries required: `gtk4`, `libadwaita-1`, `dbus-1` (`libdbus-1-dev`), `libpulse` (`libpulse-dev`), `fdk-aac` (`libfdk-aac-dev`). For AppImage packaging, `just`, `linuxdeploy`, and `appimagetool` are used (see `linux/Justfile`).
+System development libraries required: `gtk4`, `libadwaita-1`, `dbus-1` (`libdbus-1-dev`), `fdk-aac` (`libfdk-aac-dev`). Runtime audio tools (PipeWire-only): `pw-dump`, `pw-loopback`, `pw-cat`, `wpctl`. For AppImage packaging, `just`, `linuxdeploy`, and `appimagetool` are used (see `linux/Justfile`).
 
 ## Architecture & Coding Conventions
 
@@ -54,12 +54,12 @@ System development libraries required: `gtk4`, `libadwaita-1`, `dbus-1` (`libdbu
 - **Formatting (`.editorconfig`):** UTF-8, LF line endings, trailing newline, 4-space indentation for `.rs` (and `.md`, `.cpp`, `.qml`, `.kt`, `.py`), 2-space default.
 - **UI styling:** Follow the system GTK4/`libadwaita` color scheme via `adw::ColorScheme::Default` in `style::apply_styles()`; do not add a Dark/Light switcher or force `ForceDark`/`ForceLight` (user `gtk.css` themes such as Noctalia override `libadwaita` at `STYLE_PROVIDER_PRIORITY_USER`). Keep only layout CSS for custom classes in `crates/librepods-ui/src/style.rs` (using `@` libadwaita semantic colors) and reusable widgets in `crates/librepods-ui/src/components.rs`. Escape literal `&` as `&amp;` in Adwaita row titles using Pango markup.
 - **Fonts & icons:** Use the bundled open-source `DejaVuSans.ttf` (`DejaVu Sans`) in the tray renderer and GTK/Adwaita symbolic icons rather than proprietary `sf_pro.otf` or Apple private-use SF Symbols glyphs.
-- **Async & lock hygiene:** Do not spawn a new OS thread + `tokio::runtime::Runtime::new()` per UI action; dispatch async Bluetooth writes onto the shared Tokio runtime handle. Never hold `state.lock().await` across bounded channel `.send().await` or `tokio::fs` I/O — clone/serialize under the lock and drop it first. Store per-device background tasks in a `JoinSet` aborted on `Drop` (`active_airpods` in `main.rs`). Use blocking `mainloop.iterate(true)` (not busy-wait `false`) for PulseAudio helpers. Use bounded channels (`mpsc::channel(64)` + `try_send`) for real-time audio frames.
+- **Async & lock hygiene:** Do not spawn a new OS thread + `tokio::runtime::Runtime::new()` per UI action; dispatch async Bluetooth writes onto the shared Tokio runtime handle. Never hold `state.lock().await` across bounded channel `.send().await` or `tokio::fs` I/O — clone/serialize under the lock and drop it first. Store per-device background tasks in a `JoinSet` aborted on `Drop` (`active_airpods` in `main.rs`). Use native PipeWire/WirePlumber CLI helpers (`pw-dump`, `wpctl`, `pw-loopback`, `pw-cat`) — do not reintroduce `libpulse`, `pactl`, or `pacat`. Use bounded channels (`mpsc::channel(64)` + `try_send`) for real-time audio frames.
 - **No panics or undocumented `unsafe`:** Avoid `.unwrap()` / `.expect()` in production paths (outside startup runtime invariants in `main.rs`). Guard all packet indexing/slicing with length checks, `data.get(...)`, `as_chunks::<N>()`, or `checked_mul`/`checked_add`. Use `TryFrom` rather than panicking `From`. Keep `main.rs` free of `unsafe` (use `env_logger::Builder::parse_filters` instead of `env::set_var`), and put `// SAFETY:` comments on every `unsafe` block (FFI in `mic.rs`).
 - **Sensitive data in logs:** Never log raw BLE proximity keys (`IRK`, `ENC_KEY`) in hex; log only key type and byte length.
-- **Settings & disk I/O:** Use the typed `AppSettings` struct in `crates/librepods-core/src/settings.rs` (`tray_text_mode`, `stem_control`; legacy `"theme"` keys in `~/.config/librepods/app_settings.json` are safely ignored; migrates legacy `$XDG_DATA_HOME/librepods/app_settings.json`), `load_devices_map()` / `save_devices_map()` for `devices.json` (pretty JSON), and `crates/librepods-core/src/autostart.rs` (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop` with `--start-minimized` and `$APPIMAGE` support). Cache `devices.json` in UI state rather than reading from disk inside render paths or `MyTray::icon_pixmap()`.
+- **Settings & disk I/O:** Use the typed `AppSettings` struct in `crates/librepods-core/src/settings.rs` (TOML at `~/.config/librepods/app_settings.toml` with `tray_text_mode` and `stem_control`; ignores legacy `theme` fields; auto-migrates legacy `app_settings.json` from `$XDG_CONFIG_HOME/librepods/` or `$XDG_DATA_HOME/`), `load_preferences_map()` for `~/.config/librepods/preferences.toml` (falls back to legacy `preferences.json`), `load_devices_map()` / `save_devices_map()` for `devices.json` (pretty JSON), and `crates/librepods-core/src/autostart.rs` (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop` with `--start-minimized` and `$APPIMAGE` support). Cache `devices.json` in UI state rather than reading from disk inside render paths or `MyTray::icon_pixmap()`.
 - **Tray shutdown:** Emit `BluetoothUIMessage::Quit` from the tray menu so the GTK application shuts down cleanly, rather than calling `std::process::exit(0)` directly.
-- **Tests:** Keep state parsing, control-command encoding/decoding, truncated-packet/OOB regressions, `TryFrom<ATTHandles>`, autostart desktop generation, and settings round-trip logic pure and unit-tested (`#[cfg(test)] mod tests`). Current baseline: 24 unit tests passing across `librepods-core`, `librepods-bluetooth`, and `librepods-media`.
+- **Tests:** Keep state parsing, control-command encoding/decoding, truncated-packet/OOB regressions, `TryFrom<ATTHandles>`, PipeWire `pw-dump`/`wpctl` parsing, autostart desktop generation, and TOML settings/migration round-trip logic pure and unit-tested (`#[cfg(test)] mod tests`). Current baseline: 28 unit tests passing across `librepods-core`, `librepods-bluetooth`, and `librepods-media`.
 
 ## Verified AirPods Control Command Byte Values
 

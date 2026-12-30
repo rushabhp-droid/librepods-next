@@ -26,6 +26,7 @@ pub struct AirPodsDevice {
 impl Drop for AirPodsDevice {
     fn drop(&mut self) {
         self.tasks.abort_all();
+        self.aacp_manager.try_clear_mic_channel();
     }
 }
 
@@ -171,16 +172,33 @@ impl AirPodsDevice {
         let aacp_for_mic = aacp_manager.clone();
         let tray_for_mic = tray_handle.clone();
         tasks.spawn(async move {
-            let mut mic_controller = MicStreamController::new();
+            let mut mic_controller = Some(MicStreamController::new());
             while let Some(enable) = mic_toggle_rx.recv().await {
                 if enable {
-                    match mic_controller.start() {
-                        Ok(frame_tx) => {
+                    let Some(mut controller) = mic_controller.take() else {
+                        continue;
+                    };
+                    let start_result = tokio::task::spawn_blocking(move || {
+                        let res = controller.start();
+                        (controller, res)
+                    })
+                    .await;
+                    match start_result {
+                        Ok((controller, Ok(frame_tx))) => {
+                            mic_controller = Some(controller);
                             aacp_for_mic.set_mic_channel(Some(frame_tx)).await;
                             if let Err(e) = aacp_for_mic.send_request_microphone_stream().await {
                                 error!("Failed to request AirPods microphone stream: {}", e);
                                 aacp_for_mic.set_mic_channel(None).await;
-                                mic_controller.stop();
+                                if let Some(mut controller) = mic_controller.take() {
+                                    let controller = tokio::task::spawn_blocking(move || {
+                                        controller.stop();
+                                        controller
+                                    })
+                                    .await
+                                    .ok();
+                                    mic_controller = controller;
+                                }
                                 if let Some(handle) = &tray_for_mic {
                                     handle
                                         .update(|tray: &mut MyTray| tray.mic_stream_enabled = false)
@@ -190,8 +208,18 @@ impl AirPodsDevice {
                                 info!("Enabled AirPods AAC-ELD high-quality microphone stream");
                             }
                         }
-                        Err(e) => {
+                        Ok((controller, Err(e))) => {
+                            mic_controller = Some(controller);
                             error!("Failed to start AirPods virtual mic: {}", e);
+                            if let Some(handle) = &tray_for_mic {
+                                handle
+                                    .update(|tray: &mut MyTray| tray.mic_stream_enabled = false)
+                                    .await;
+                            }
+                        }
+                        Err(e) => {
+                            error!("Mic start task failed: {}", e);
+                            mic_controller = Some(MicStreamController::new());
                             if let Some(handle) = &tray_for_mic {
                                 handle
                                     .update(|tray: &mut MyTray| tray.mic_stream_enabled = false)
@@ -204,11 +232,20 @@ impl AirPodsDevice {
                     if let Err(e) = aacp_for_mic.send_end_microphone_stream().await {
                         error!("Failed to end AirPods microphone stream: {}", e);
                     }
-                    mic_controller.stop();
+                    if let Some(mut controller) = mic_controller.take() {
+                        mic_controller = tokio::task::spawn_blocking(move || {
+                            controller.stop();
+                            controller
+                        })
+                        .await
+                        .ok();
+                    }
                 }
             }
             aacp_for_mic.set_mic_channel(None).await;
-            mic_controller.stop();
+            if let Some(mut controller) = mic_controller.take() {
+                let _ = tokio::task::spawn_blocking(move || controller.stop()).await;
+            }
         });
 
         let aacp_manager_clone = aacp_manager.clone();
@@ -396,26 +433,19 @@ impl AirPodsDevice {
                                 "Sending new Tipi packet for device {}, and sending media info to the device",
                                 device.mac
                             );
-                            let aacp_manager_clone = aacp_manager_clone_events.clone();
-                            let local_mac_clone = local_mac.clone();
-                            let device_mac_clone = device.mac.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = aacp_manager_clone
-                                    .send_media_information_new_device(
-                                        &local_mac_clone,
-                                        &device_mac_clone,
-                                    )
-                                    .await
-                                {
-                                    error!("Failed to send media info new device: {}", e);
-                                }
-                                if let Err(e) = aacp_manager_clone
-                                    .send_add_tipi_device(&local_mac_clone, &device_mac_clone)
-                                    .await
-                                {
-                                    error!("Failed to send add tipi device: {}", e);
-                                }
-                            });
+                            let device_mac = device.mac.clone();
+                            if let Err(e) = aacp_manager_clone_events
+                                .send_media_information_new_device(&local_mac, &device_mac)
+                                .await
+                            {
+                                error!("Failed to send media info new device: {}", e);
+                            }
+                            if let Err(e) = aacp_manager_clone_events
+                                .send_add_tipi_device(&local_mac, &device_mac)
+                                .await
+                            {
+                                error!("Failed to send add tipi device: {}", e);
+                            }
                         }
                     }
                     AACPEvent::OwnershipToFalseRequest => {

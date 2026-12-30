@@ -8,9 +8,8 @@ use hex;
 use librepods_core::crypto::ah;
 use librepods_core::models::{DeviceInformation, DeviceType};
 use librepods_core::protocol_types::{BatteryStatus, LeBatteryUpdate};
-use librepods_core::settings::{get_preferences_path, load_devices_map};
+use librepods_core::settings::{load_devices_map, load_preferences_map};
 use log::{debug, info};
-use serde_json;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -108,8 +107,10 @@ pub async fn start_le_monitor(
                         && let Ok(irk) = <[u8; 16]>::try_from(irk_bytes.as_slice())
                     {
                         debug!(
-                            "Verifying RPA {} for airpods MAC {} with IRK {}",
-                            addr_str, airpods_mac, info.le_keys.irk
+                            "Verifying RPA {} for airpods MAC {} (IRK len={})",
+                            addr_str,
+                            airpods_mac,
+                            irk.len()
                         );
                         if verify_rpa(&addr_str, &irk) {
                             info!(
@@ -163,21 +164,15 @@ pub async fn start_le_monitor(
                                         continue;
                                     };
                                     let decrypted = decrypt_with_cipher(cipher, &last_16);
-                                    debug!(
-                                        "Decrypted data from airpods_mac {}: {}",
-                                        airpods_mac,
-                                        hex::encode(decrypted)
-                                    );
-
                                     let connection_state = apple_data[10] as usize;
-                                    debug!("Connection state: {}", connection_state);
+                                    debug!(
+                                        "Decrypted LE payload for {} ({} bytes, connection_state={})",
+                                        airpods_mac,
+                                        decrypted.len(),
+                                        connection_state
+                                    );
                                     if connection_state == 0x00 {
-                                        let pref_path = get_preferences_path();
-                                        let preferences: HashMap<String, HashMap<String, bool>> =
-                                            std::fs::read_to_string(&pref_path)
-                                                .ok()
-                                                .and_then(|s| serde_json::from_str(&s).ok())
-                                                .unwrap_or_default();
+                                        let preferences = load_preferences_map();
                                         let auto_connect = preferences
                                             .get(&airpods_mac)
                                             .and_then(|prefs| prefs.get("autoConnect"))

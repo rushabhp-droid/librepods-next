@@ -1,7 +1,7 @@
 use crate::airpods::{
     AirPodsCallbacks, AirPodsView, RemoveFn, RenameFn, SendCmdFn, SendDebouncedFn,
 };
-use crate::components::{info_row, rail_button, short_device_label};
+use crate::components::{info_row, rail_button, short_device_label, show_toast};
 use crate::messages::BluetoothUIMessage;
 use crate::nothing::NothingView;
 use crate::style;
@@ -64,10 +64,30 @@ struct UiState {
 }
 
 impl UiState {
-    fn spawn_airpods_cmd(&self, mac: String, id: ControlCommandIdentifiers, payload: Vec<u8>) {
-        let managers = Arc::clone(&self.device_managers);
+    fn cancel_debounce_timers(&mut self, mac: &str) {
+        let keys: Vec<_> = self
+            .debounce_timers
+            .keys()
+            .filter(|(m, _)| m == mac)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(source_id) = self.debounce_timers.remove(&key) {
+                source_id.remove();
+            }
+        }
+    }
+
+    fn spawn_airpods_cmd(
+        managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
+        tokio_handle: tokio::runtime::Handle,
+        overlay: adw::ToastOverlay,
+        mac: String,
+        id: ControlCommandIdentifiers,
+        payload: Vec<u8>,
+    ) {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        self.tokio_handle.spawn(async move {
+        tokio_handle.spawn(async move {
             let res = async {
                 let guard = managers.read().await;
                 let dev = guard
@@ -84,22 +104,21 @@ impl UiState {
             .await;
             let _ = tx.send(res);
         });
-        let overlay = self.toast_overlay.clone();
         glib::MainContext::default().spawn_local(async move {
             if let Ok(Err(err)) = rx.await {
                 error!("{}", err);
-                let toast = adw::Toast::new(&err);
-                toast.set_timeout(4);
-                overlay.add_toast(toast);
+                show_toast(&overlay, &err, 4);
             }
         });
     }
 
     fn select_page(rc_self: &Rc<RefCell<Self>>, page: ActivePage) {
-        let stack_name = {
+        let (stack, stack_name, is_saved_device) = {
             let mut st = rc_self.borrow_mut();
             st.active_page = page.clone();
-            match &page {
+            let saved =
+                matches!(&page, ActivePage::Device(mac) if st.devices_list.contains_key(mac));
+            let name = match &page {
                 ActivePage::None => "empty".to_string(),
                 ActivePage::Settings => "settings".to_string(),
                 ActivePage::AddDevice => "add-device".to_string(),
@@ -110,13 +129,23 @@ impl UiState {
                         "disconnected".to_string()
                     }
                 }
-            }
+            };
+            (st.content_stack.clone(), name, saved)
         };
 
-        rc_self
-            .borrow()
-            .content_stack
-            .set_visible_child_name(&stack_name);
+        if stack.child_by_name(&stack_name).is_some() {
+            stack.set_visible_child_name(&stack_name);
+        } else {
+            debug!(
+                "Stack child '{}' not found; falling back to empty/disconnected view",
+                stack_name
+            );
+            if is_saved_device && stack.child_by_name("disconnected").is_some() {
+                stack.set_visible_child_name("disconnected");
+            } else {
+                stack.set_visible_child_name("empty");
+            }
+        }
         Self::rebuild_rail(rc_self);
 
         if matches!(page, ActivePage::AddDevice) {
@@ -162,9 +191,11 @@ impl UiState {
                 selected,
                 Some(connected),
             );
-            let rc_cb = rc_self.clone();
+            let weak_cb = Rc::downgrade(rc_self);
             btn.connect_clicked(move |_| {
-                Self::select_page(&rc_cb, ActivePage::Device(mac.clone()));
+                if let Some(rc_cb) = weak_cb.upgrade() {
+                    Self::select_page(&rc_cb, ActivePage::Device(mac.clone()));
+                }
             });
             devices_box.append(&btn);
         }
@@ -178,9 +209,11 @@ impl UiState {
             active == ActivePage::Settings,
             None,
         );
-        let rc_cb = rc_self.clone();
+        let weak_cb = Rc::downgrade(rc_self);
         settings_btn.connect_clicked(move |_| {
-            Self::select_page(&rc_cb, ActivePage::Settings);
+            if let Some(rc_cb) = weak_cb.upgrade() {
+                Self::select_page(&rc_cb, ActivePage::Settings);
+            }
         });
         settings_holder.append(&settings_btn);
     }
@@ -194,9 +227,11 @@ impl UiState {
             (dtype, data, dstate, st.toast_overlay.clone())
         };
 
-        let rc_remove = rc_self.clone();
+        let weak_remove = Rc::downgrade(rc_self);
         let on_remove: RemoveFn = Rc::new(move |m| {
-            Self::remove_device(&rc_remove, &m);
+            if let Some(rc_remove) = weak_remove.upgrade() {
+                Self::remove_device(&rc_remove, &m);
+            }
         });
 
         match (device_type, state_opt) {
@@ -210,29 +245,43 @@ impl UiState {
                     return;
                 }
 
-                let rc_send = rc_self.clone();
+                let weak_send = Rc::downgrade(rc_self);
                 let on_send: SendCmdFn = Rc::new(move |m, id, payload| {
-                    let mut st = rc_send.borrow_mut();
-                    let next_state =
-                        if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(&m) {
-                            s.apply_control_command(&ControlCommandStatus {
-                                identifier: id,
-                                value: payload.clone(),
-                            });
-                            Some(s.clone())
-                        } else {
-                            None
-                        };
-                    if let Some(next_state) = next_state
-                        && let Some(view) = st.airpods_views.get(&m)
-                    {
+                    let Some(rc_send) = weak_send.upgrade() else {
+                        return;
+                    };
+                    let (view_opt, next_state, managers, tokio_h, overlay) = {
+                        let mut st = rc_send.borrow_mut();
+                        let next_state =
+                            if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(&m) {
+                                s.apply_control_command(&ControlCommandStatus {
+                                    identifier: id,
+                                    value: payload.clone(),
+                                });
+                                Some(s.clone())
+                            } else {
+                                None
+                            };
+                        let view_opt = st.airpods_views.get(&m).cloned();
+                        (
+                            view_opt,
+                            next_state,
+                            Arc::clone(&st.device_managers),
+                            st.tokio_handle.clone(),
+                            st.toast_overlay.clone(),
+                        )
+                    };
+                    if let (Some(view), Some(next_state)) = (view_opt, next_state) {
                         view.apply_state(&next_state);
                     }
-                    st.spawn_airpods_cmd(m, id, payload);
+                    Self::spawn_airpods_cmd(managers, tokio_h, overlay, m, id, payload);
                 });
 
-                let rc_deb = rc_self.clone();
+                let weak_deb = Rc::downgrade(rc_self);
                 let on_debounced: SendDebouncedFn = Rc::new(move |m, id, payload| {
+                    let Some(rc_deb) = weak_deb.upgrade() else {
+                        return;
+                    };
                     let mut st = rc_deb.borrow_mut();
                     if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(&m) {
                         s.apply_control_command(&ControlCommandStatus {
@@ -244,23 +293,43 @@ impl UiState {
                     if let Some(old_id) = st.debounce_timers.remove(&key) {
                         old_id.remove();
                     }
-                    let rc_fire = rc_deb.clone();
+                    let weak_fire = Rc::downgrade(&rc_deb);
                     let m_fire = m.clone();
                     let payload_fire = payload.clone();
                     let source_id = glib::timeout_add_local_once(
                         Duration::from_millis(SLIDER_DEBOUNCE_MS),
                         move || {
-                            let mut st = rc_fire.borrow_mut();
-                            st.debounce_timers.remove(&(m_fire.clone(), id));
-                            st.spawn_airpods_cmd(m_fire, id, payload_fire);
+                            let Some(rc_fire) = weak_fire.upgrade() else {
+                                return;
+                            };
+                            let (managers, tokio_h, overlay) = {
+                                let mut st = rc_fire.borrow_mut();
+                                st.debounce_timers.remove(&(m_fire.clone(), id));
+                                (
+                                    Arc::clone(&st.device_managers),
+                                    st.tokio_handle.clone(),
+                                    st.toast_overlay.clone(),
+                                )
+                            };
+                            Self::spawn_airpods_cmd(
+                                managers,
+                                tokio_h,
+                                overlay,
+                                m_fire,
+                                id,
+                                payload_fire,
+                            );
                         },
                     );
                     st.debounce_timers.insert(key, source_id);
                 });
 
-                let rc_ren = rc_self.clone();
+                let weak_ren = Rc::downgrade(rc_self);
                 let on_rename: RenameFn = Rc::new(move |m, name| {
-                    let managers = {
+                    let Some(rc_ren) = weak_ren.upgrade() else {
+                        return;
+                    };
+                    let (view_opt, next_state, devices_snapshot, managers, handle, overlay) = {
                         let mut st = rc_ren.borrow_mut();
                         let next_state =
                             if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(&m) {
@@ -270,20 +339,29 @@ impl UiState {
                             } else {
                                 None
                             };
-                        if let Some(next_state) = next_state
-                            && let Some(view) = st.airpods_views.get(&m)
-                        {
-                            view.apply_state(&next_state);
-                        }
-                        if let Some(entry) = st.devices_list.get_mut(&m) {
+                        let view_opt = st.airpods_views.get(&m).cloned();
+                        let devices_snapshot = if let Some(entry) = st.devices_list.get_mut(&m) {
                             entry.name = name.clone();
-                            save_devices_map(&st.devices_list);
-                        }
-                        Arc::clone(&st.device_managers)
+                            Some(st.devices_list.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            view_opt,
+                            next_state,
+                            devices_snapshot,
+                            Arc::clone(&st.device_managers),
+                            st.tokio_handle.clone(),
+                            st.toast_overlay.clone(),
+                        )
                     };
+                    if let (Some(view), Some(next_state)) = (view_opt, next_state) {
+                        view.apply_state(&next_state);
+                    }
+                    if let Some(snapshot) = devices_snapshot {
+                        save_devices_map(&snapshot);
+                    }
                     Self::rebuild_rail(&rc_ren);
-                    let handle = rc_ren.borrow().tokio_handle.clone();
-                    let overlay = rc_ren.borrow().toast_overlay.clone();
                     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
                     handle.spawn(async move {
                         let res = async {
@@ -305,14 +383,10 @@ impl UiState {
                     glib::MainContext::default().spawn_local(async move {
                         match rx.await {
                             Ok(Ok(())) => {
-                                let toast = adw::Toast::new("Device renamed");
-                                toast.set_timeout(2);
-                                overlay.add_toast(toast);
+                                show_toast(&overlay, "Device renamed", 2);
                             }
                             Ok(Err(err)) => {
-                                let toast = adw::Toast::new(&err);
-                                toast.set_timeout(4);
-                                overlay.add_toast(toast);
+                                show_toast(&overlay, &err, 4);
                             }
                             Err(_) => {}
                         }
@@ -331,10 +405,12 @@ impl UiState {
                         on_remove,
                     },
                 ));
-                let mut st = rc_self.borrow_mut();
-                st.content_stack
-                    .add_named(&view.widget, Some(&format!("device:{}", mac)));
-                st.airpods_views.insert(mac.to_string(), view);
+                let stack = {
+                    let mut st = rc_self.borrow_mut();
+                    st.airpods_views.insert(mac.to_string(), view.clone());
+                    st.content_stack.clone()
+                };
+                stack.add_named(&view.widget, Some(&format!("device:{}", mac)));
             }
             (Some(DeviceType::Nothing), Some(DeviceState::Nothing(n_state))) => {
                 let already = rc_self.borrow().nothing_views.get(mac).cloned();
@@ -346,8 +422,11 @@ impl UiState {
                     return;
                 }
 
-                let rc_anc = rc_self.clone();
+                let weak_anc = Rc::downgrade(rc_self);
                 let on_anc: Rc<dyn Fn(String, NothingAncMode)> = Rc::new(move |m, mode| {
+                    let Some(rc_anc) = weak_anc.upgrade() else {
+                        return;
+                    };
                     let (managers, handle, overlay) = {
                         let mut st = rc_anc.borrow_mut();
                         if let Some(DeviceState::Nothing(s)) = st.device_states.get_mut(&m) {
@@ -396,9 +475,7 @@ impl UiState {
                     });
                     glib::MainContext::default().spawn_local(async move {
                         if let Ok(Err(err)) = rx.await {
-                            let toast = adw::Toast::new(&err);
-                            toast.set_timeout(4);
-                            overlay.add_toast(toast);
+                            show_toast(&overlay, &err, 4);
                         }
                     });
                 });
@@ -411,31 +488,30 @@ impl UiState {
                     on_anc,
                     on_remove,
                 ));
-                let mut st = rc_self.borrow_mut();
-                st.content_stack
-                    .add_named(&view.widget, Some(&format!("device:{}", mac)));
-                st.nothing_views.insert(mac.to_string(), view);
+                let stack = {
+                    let mut st = rc_self.borrow_mut();
+                    st.nothing_views.insert(mac.to_string(), view.clone());
+                    st.content_stack.clone()
+                };
+                stack.add_named(&view.widget, Some(&format!("device:{}", mac)));
             }
             _ => {}
         }
     }
 
     fn remove_device(rc_self: &Rc<RefCell<Self>>, mac: &str) {
-        let (removed_name, next_page, overlay) = {
+        let (removed_name, devices_snapshot, stack, ap_view, n_view, next_page, overlay) = {
             let mut st = rc_self.borrow_mut();
+            st.cancel_debounce_timers(mac);
             let name = st
                 .devices_list
                 .remove(mac)
                 .map(|d| d.name)
                 .unwrap_or_else(|| mac.to_string());
-            save_devices_map(&st.devices_list);
+            let devices_snapshot = st.devices_list.clone();
             st.device_states.remove(mac);
-            if let Some(view) = st.airpods_views.remove(mac) {
-                st.content_stack.remove(&view.widget);
-            }
-            if let Some(view) = st.nothing_views.remove(mac) {
-                st.content_stack.remove(&view.widget);
-            }
+            let ap_view = st.airpods_views.remove(mac);
+            let n_view = st.nothing_views.remove(mac);
             let next = if matches!(&st.active_page, ActivePage::Device(m) if m == mac) {
                 st.connected_devices
                     .first()
@@ -445,11 +521,24 @@ impl UiState {
             } else {
                 None
             };
-            (name, next, st.toast_overlay.clone())
+            (
+                name,
+                devices_snapshot,
+                st.content_stack.clone(),
+                ap_view,
+                n_view,
+                next,
+                st.toast_overlay.clone(),
+            )
         };
-        let toast = adw::Toast::new(&format!("Removed {}", removed_name));
-        toast.set_timeout(2);
-        overlay.add_toast(toast);
+        save_devices_map(&devices_snapshot);
+        if let Some(view) = ap_view {
+            stack.remove(&view.widget);
+        }
+        if let Some(view) = n_view {
+            stack.remove(&view.widget);
+        }
+        show_toast(&overlay, &format!("Removed {}", removed_name), 2);
         if let Some(p) = next_page {
             Self::select_page(rc_self, p);
         } else {
@@ -468,8 +557,10 @@ impl UiState {
             BluetoothUIMessage::OpenWindow => window.present(),
             BluetoothUIMessage::DevicesUpdated => {
                 let updated = load_devices_map();
-                {
+                let (ap_updates, n_updates) = {
                     let mut st = rc_self.borrow_mut();
+                    let mut ap_updates = Vec::new();
+                    let mut n_updates = Vec::new();
                     for (mac, data) in &updated {
                         if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(mac)
                             && !data.name.is_empty()
@@ -478,25 +569,34 @@ impl UiState {
                             s.rename_draft = data.name.clone();
                         }
                         if let Some(view) = st.airpods_views.get(mac) {
-                            view.update_info(data);
+                            ap_updates.push((view.clone(), data.clone()));
                         }
                         if let Some(view) = st.nothing_views.get(mac) {
-                            view.update_info(data);
+                            n_updates.push((view.clone(), data.clone()));
                         }
                     }
                     st.devices_list = updated;
+                    (ap_updates, n_updates)
+                };
+                for (view, data) in ap_updates {
+                    view.update_info(&data);
+                }
+                for (view, data) in n_updates {
+                    view.update_info(&data);
                 }
                 Self::rebuild_rail(rc_self);
             }
             BluetoothUIMessage::DeviceConnected(mac) => {
                 debug!("Device connected: {}", mac);
-                let auto_select = {
+                let updated_devices = load_devices_map();
+                let (auto_select, async_state_fetch) = {
                     let mut st = rc_self.borrow_mut();
                     if !st.connected_devices.contains(&mac) {
                         st.connected_devices.push(mac.clone());
                     }
-                    st.devices_list = load_devices_map();
+                    st.devices_list = updated_devices;
                     let device_type = st.devices_list.get(&mac).map(|d| d.type_.clone());
+                    let mut async_state_fetch = None;
                     match device_type {
                         Some(DeviceType::AirPods) => {
                             let name = st
@@ -515,6 +615,15 @@ impl UiState {
                                     &state.control_command_status_list,
                                 )
                             } else {
+                                debug!(
+                                    "Lock contended while reading initial AirPods state for {}; fetching asynchronously",
+                                    mac
+                                );
+                                async_state_fetch = Some((
+                                    Arc::clone(&st.device_managers),
+                                    st.tokio_handle.clone(),
+                                    name.clone(),
+                                ));
                                 AirPodsState::from_control_commands(name, vec![], &[])
                             };
                             st.device_states
@@ -530,10 +639,64 @@ impl UiState {
                         }
                         None => {}
                     }
-                    st.active_page == ActivePage::None
+                    (st.active_page == ActivePage::None, async_state_fetch)
                 };
 
                 Self::ensure_device_view(rc_self, &mac);
+                if let Some((managers, tokio_h, fallback_name)) = async_state_fetch {
+                    let (tx, rx) = tokio::sync::oneshot::channel::<Option<AirPodsState>>();
+                    let mac_fetch = mac.clone();
+                    tokio_h.spawn(async move {
+                        let fetched = {
+                            let guard = managers.read().await;
+                            guard.get(&mac_fetch).and_then(|dev| dev.aacp())
+                        };
+                        let state_opt = if let Some(aacp) = fetched {
+                            let state = aacp.state.lock().await;
+                            Some(AirPodsState::from_control_commands(
+                                fallback_name,
+                                state.battery_info.clone(),
+                                &state.control_command_status_list,
+                            ))
+                        } else {
+                            None
+                        };
+                        let _ = tx.send(state_opt);
+                    });
+                    let weak_self = Rc::downgrade(rc_self);
+                    let mac_apply = mac.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let Ok(Some(fetched_state)) = rx.await else {
+                            return;
+                        };
+                        let Some(rc_apply) = weak_self.upgrade() else {
+                            return;
+                        };
+                        let (view_opt, next_state) = {
+                            let mut st = rc_apply.borrow_mut();
+                            if !st.connected_devices.contains(&mac_apply) {
+                                return;
+                            }
+                            let name = st
+                                .devices_list
+                                .get(&mac_apply)
+                                .map(|d| d.name.clone())
+                                .filter(|n| !n.is_empty());
+                            let mut updated = fetched_state;
+                            if let Some(n) = name {
+                                updated.device_name = n.clone();
+                                updated.rename_draft = n;
+                            }
+                            if let Some(slot) = st.device_states.get_mut(&mac_apply) {
+                                *slot = DeviceState::AirPods(updated.clone());
+                            }
+                            (st.airpods_views.get(&mac_apply).cloned(), updated)
+                        };
+                        if let Some(view) = view_opt {
+                            view.apply_state(&next_state);
+                        }
+                    });
+                }
                 if auto_select {
                     Self::select_page(rc_self, ActivePage::Device(mac));
                 } else {
@@ -542,16 +705,13 @@ impl UiState {
             }
             BluetoothUIMessage::DeviceDisconnected(mac) => {
                 debug!("Device disconnected: {}", mac);
-                let (next_page, no_airpods_left, tray_handle, tokio_h) = {
+                let (stack, ap_view, n_view, next_page, no_airpods_left, tray_handle, tokio_h) = {
                     let mut st = rc_self.borrow_mut();
+                    st.cancel_debounce_timers(&mac);
                     st.connected_devices.retain(|d| d != &mac);
                     st.device_states.remove(&mac);
-                    if let Some(view) = st.airpods_views.remove(&mac) {
-                        st.content_stack.remove(&view.widget);
-                    }
-                    if let Some(view) = st.nothing_views.remove(&mac) {
-                        st.content_stack.remove(&view.widget);
-                    }
+                    let ap_view = st.airpods_views.remove(&mac);
+                    let n_view = st.nothing_views.remove(&mac);
                     let has_airpods = st
                         .connected_devices
                         .iter()
@@ -566,12 +726,21 @@ impl UiState {
                         None
                     };
                     (
+                        st.content_stack.clone(),
+                        ap_view,
+                        n_view,
                         next,
                         !has_airpods,
                         st.tray_handle.clone(),
                         st.tokio_handle.clone(),
                     )
                 };
+                if let Some(view) = ap_view {
+                    stack.remove(&view.widget);
+                }
+                if let Some(view) = n_view {
+                    stack.remove(&view.widget);
+                }
                 if no_airpods_left && let Some(handle) = tray_handle {
                     tokio_h.spawn(async move {
                         handle
@@ -588,9 +757,11 @@ impl UiState {
                 }
             }
             BluetoothUIMessage::AACPUIEvent(mac, event) => {
-                let mut st = rc_self.borrow_mut();
-                let next_state =
-                    if let Some(DeviceState::AirPods(ap_state)) = st.device_states.get_mut(&mac) {
+                let (view_opt, next_state) = {
+                    let mut st = rc_self.borrow_mut();
+                    let next_state = if let Some(DeviceState::AirPods(ap_state)) =
+                        st.device_states.get_mut(&mac)
+                    {
                         let changed = match event {
                             AACPEvent::ControlCommand(status) => {
                                 ap_state.apply_control_command(&status)
@@ -605,9 +776,10 @@ impl UiState {
                     } else {
                         None
                     };
-                if let Some(next_state) = next_state
-                    && let Some(view) = st.airpods_views.get(&mac)
-                {
+                    let view_opt = st.airpods_views.get(&mac).cloned();
+                    (view_opt, next_state)
+                };
+                if let (Some(view), Some(next_state)) = (view_opt, next_state) {
                     view.apply_state(&next_state);
                 }
             }
@@ -627,9 +799,12 @@ impl UiState {
             let list = load_paired_devices().await;
             let _ = tx.send(list);
         });
-        let rc_cb = rc_self.clone();
+        let weak_cb = Rc::downgrade(rc_self);
         glib::MainContext::default().spawn_local(async move {
             let Ok(paired) = rx.await else {
+                return;
+            };
+            let Some(rc_cb) = weak_cb.upgrade() else {
                 return;
             };
             let (existing, group, old_list) = {
@@ -662,11 +837,14 @@ impl UiState {
                 let add_btn = gtk::Button::with_label("Add");
                 add_btn.add_css_class("suggested-action");
                 add_btn.set_valign(gtk::Align::Center);
-                let rc_add = rc_cb.clone();
+                let weak_add = Rc::downgrade(&rc_cb);
                 let mac_add = mac.clone();
                 let name_add = name.clone();
                 add_btn.connect_clicked(move |_| {
-                    {
+                    let Some(rc_add) = weak_add.upgrade() else {
+                        return;
+                    };
+                    let (devices_snapshot, overlay) = {
                         let mut st = rc_add.borrow_mut();
                         st.devices_list.insert(
                             mac_add.clone(),
@@ -676,12 +854,11 @@ impl UiState {
                                 information: None,
                             },
                         );
-                        save_devices_map(&st.devices_list);
-                    }
+                        (st.devices_list.clone(), st.toast_overlay.clone())
+                    };
+                    save_devices_map(&devices_snapshot);
                     Self::rebuild_rail(&rc_add);
-                    let toast = adw::Toast::new(&format!("Added {}", name_add));
-                    toast.set_timeout(2);
-                    rc_add.borrow().toast_overlay.add_toast(toast);
+                    show_toast(&overlay, &format!("Added {}", name_add), 2);
                     Self::select_page(&rc_add, ActivePage::Device(mac_add.clone()));
                 });
                 row.add_suffix(&add_btn);
@@ -720,6 +897,10 @@ pub fn start_ui(
     let app_settings = Rc::new(app_settings);
 
     app.connect_activate(move |app| {
+        if let Some(win) = app.windows().into_iter().next() {
+            win.present();
+            return;
+        }
         let hold_guard = app.hold();
         style::apply_styles();
 
@@ -909,15 +1090,22 @@ pub fn start_ui(
         }));
 
         // Wire tray text mode toggle
-        let rc_tray = ui_state.clone();
+        let weak_tray = Rc::downgrade(&ui_state);
         tray_row.connect_active_notify(move |r| {
+            let Some(rc_tray) = weak_tray.upgrade() else {
+                return;
+            };
             let enabled = r.is_active();
-            let (handle_opt, tokio_h) = {
+            let (settings_snapshot, handle_opt, tokio_h) = {
                 let mut st = rc_tray.borrow_mut();
                 st.settings.tray_text_mode = enabled;
-                st.settings.save();
-                (st.tray_handle.clone(), st.tokio_handle.clone())
+                (
+                    st.settings.clone(),
+                    st.tray_handle.clone(),
+                    st.tokio_handle.clone(),
+                )
             };
+            settings_snapshot.save();
             if let Some(handle) = handle_opt {
                 tokio_h.spawn(async move {
                     handle
@@ -930,7 +1118,7 @@ pub fn start_ui(
         });
 
         // Wire Launch at Login toggle (XDG autostart)
-        let overlay_auto = toast_overlay.clone();
+        let overlay_auto = toast_overlay.downgrade();
         let sync_auto = autostart_sync.clone();
         autostart_row.connect_active_notify(move |r| {
             if sync_auto.get() {
@@ -942,44 +1130,70 @@ pub fn start_ui(
                 sync_auto.set(true);
                 r.set_active(!enabled);
                 sync_auto.set(false);
-                let toast = adw::Toast::new(&format!("Failed to update startup setting: {}", e));
-                toast.set_timeout(4);
-                overlay_auto.add_toast(toast);
-            } else {
+                if let Some(overlay) = overlay_auto.upgrade() {
+                    show_toast(
+                        &overlay,
+                        &format!("Failed to update startup setting: {}", e),
+                        4,
+                    );
+                }
+            } else if let Some(overlay) = overlay_auto.upgrade() {
                 let msg = if enabled {
                     "LibrePods will launch at login"
                 } else {
                     "Removed LibrePods from login startup"
                 };
-                let toast = adw::Toast::new(msg);
-                toast.set_timeout(2);
-                overlay_auto.add_toast(toast);
+                show_toast(&overlay, msg, 2);
             }
         });
 
         // Wire stem control toggle
-        let rc_stem = ui_state.clone();
+        let weak_stem = Rc::downgrade(&ui_state);
         stem_row.connect_active_notify(move |r| {
+            let Some(rc_stem) = weak_stem.upgrade() else {
+                return;
+            };
             let enabled = r.is_active();
-            let mut st = rc_stem.borrow_mut();
-            st.settings.stem_control = enabled;
-            st.settings.save();
-            st.stem_control.store(enabled, Ordering::Relaxed);
             let bitmask = if enabled { 0x06 } else { 0x00 };
-            let targets: Vec<String> = st
-                .connected_devices
-                .iter()
-                .filter(|mac| matches!(st.device_states.get(*mac), Some(DeviceState::AirPods(_))))
-                .cloned()
-                .collect();
+            let (settings_snapshot, targets, managers, tokio_h, overlay) = {
+                let mut st = rc_stem.borrow_mut();
+                st.settings.stem_control = enabled;
+                st.stem_control.store(enabled, Ordering::Relaxed);
+                let targets: Vec<String> = st
+                    .connected_devices
+                    .iter()
+                    .filter(|mac| {
+                        matches!(st.device_states.get(*mac), Some(DeviceState::AirPods(_)))
+                    })
+                    .cloned()
+                    .collect();
+                (
+                    st.settings.clone(),
+                    targets,
+                    Arc::clone(&st.device_managers),
+                    st.tokio_handle.clone(),
+                    st.toast_overlay.clone(),
+                )
+            };
+            settings_snapshot.save();
             for mac in targets {
-                st.spawn_airpods_cmd(mac, ControlCommandIdentifiers::StemConfig, vec![bitmask]);
+                UiState::spawn_airpods_cmd(
+                    Arc::clone(&managers),
+                    tokio_h.clone(),
+                    overlay.clone(),
+                    mac,
+                    ControlCommandIdentifiers::StemConfig,
+                    vec![bitmask],
+                );
             }
         });
 
         // Wire Remove Device button on disconnected page
-        let rc_disc_rm = ui_state.clone();
+        let weak_disc_rm = Rc::downgrade(&ui_state);
         disconnected_remove_btn.connect_clicked(move |_| {
+            let Some(rc_disc_rm) = weak_disc_rm.upgrade() else {
+                return;
+            };
             let mac_opt = match &rc_disc_rm.borrow().active_page {
                 ActivePage::Device(m) => Some(m.clone()),
                 _ => None,
@@ -990,9 +1204,11 @@ pub fn start_ui(
         });
 
         // Wire + FAB
-        let rc_fab = ui_state.clone();
+        let weak_fab = Rc::downgrade(&ui_state);
         add_fab.connect_clicked(move |_| {
-            UiState::select_page(&rc_fab, ActivePage::AddDevice);
+            if let Some(rc_fab) = weak_fab.upgrade() {
+                UiState::select_page(&rc_fab, ActivePage::AddDevice);
+            }
         });
 
         UiState::rebuild_rail(&ui_state);
@@ -1010,6 +1226,7 @@ pub fn start_ui(
                 while let Some(msg) = rx.recv().await {
                     UiState::handle_bt_message(&rc_bt, &app_cb, &win_cb, msg);
                 }
+                log::warn!("UI message channel closed; backend loop may have exited");
             });
         }
 

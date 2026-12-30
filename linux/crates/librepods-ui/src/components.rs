@@ -5,6 +5,15 @@ use librepods_core::protocol_types::{BatteryComponent, BatteryInfo, BatteryStatu
 use std::cell::Cell;
 use std::rc::Rc;
 
+pub fn show_toast(overlay: &adw::ToastOverlay, msg: &str, timeout: u32) {
+    let toast = adw::Toast::builder()
+        .title(msg)
+        .use_markup(false)
+        .timeout(timeout)
+        .build();
+    overlay.add_toast(toast);
+}
+
 pub fn status_pill(label: &str, online: bool) -> gtk::Label {
     let pill = gtk::Label::new(Some(label));
     pill.add_css_class("status-pill");
@@ -161,10 +170,12 @@ impl SliderRow {
 
         let syncing = Rc::new(Cell::new(false));
         let syncing_cb = syncing.clone();
-        let val_lbl_cb = value_label.clone();
+        let val_lbl_weak = value_label.downgrade();
         scale.connect_value_changed(move |s| {
             let v = s.value().round().clamp(0.0, 100.0) as u8;
-            val_lbl_cb.set_text(&format!("{}%", v));
+            if let Some(val_lbl_cb) = val_lbl_weak.upgrade() {
+                val_lbl_cb.set_text(&format!("{}%", v));
+            }
             if syncing_cb.get() {
                 return;
             }
@@ -222,18 +233,21 @@ pub fn info_row(
         copy_btn.set_valign(gtk::Align::Center);
         copy_btn.set_tooltip_text(Some("Copy to clipboard"));
 
-        let toast_overlay_cb = toast_overlay.clone();
-        let val_lbl_cb = val_lbl.clone();
+        let toast_overlay_weak = toast_overlay.downgrade();
+        let val_lbl_weak = val_lbl.downgrade();
         let title_owned = title.to_string();
         copy_btn.connect_clicked(move |btn| {
+            let Some(val_lbl_cb) = val_lbl_weak.upgrade() else {
+                return;
+            };
             let text = val_lbl_cb.text();
             if text.is_empty() || text == "—" {
                 return;
             }
             btn.clipboard().set_text(&text);
-            let toast = adw::Toast::new(&format!("Copied {}", title_owned));
-            toast.set_timeout(2);
-            toast_overlay_cb.add_toast(toast);
+            if let Some(toast_overlay_cb) = toast_overlay_weak.upgrade() {
+                show_toast(&toast_overlay_cb, &format!("Copied {}", title_owned), 2);
+            }
         });
         row.add_suffix(&copy_btn);
     }
@@ -383,5 +397,19 @@ pub fn short_device_label(name: &str) -> String {
         format!("{}…", truncated)
     } else {
         truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_device_label_truncates_and_uses_first_word() {
+        assert_eq!(short_device_label("AirPods Pro"), "AirPods");
+        assert_eq!(short_device_label("Headphones Test"), "Headphone…");
+        assert_eq!(short_device_label("123456789"), "123456789");
+        assert_eq!(short_device_label("1234567890"), "123456789…");
+        assert_eq!(short_device_label(""), "");
     }
 }
