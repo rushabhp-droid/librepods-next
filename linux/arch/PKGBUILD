@@ -1,7 +1,7 @@
 # Maintainer: LibrePods contributors
 pkgname=librepods-git
 _pkgname=librepods
-pkgver=0.2.0.r0.g0000000
+pkgver=0.2.0.r750.g765c3c7
 pkgrel=1
 pkgdesc='Unlock Apple AirPods features on Linux (Rust + GTK4/libadwaita)'
 arch=('x86_64' 'aarch64')
