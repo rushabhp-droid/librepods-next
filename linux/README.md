@@ -22,6 +22,9 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 
 ### Settings
 
+> [!NOTE]
+> These screenshots were captured before removing the in-app Theme switcher; LibrePods now follows your system GTK4/`libadwaita` color scheme automatically under **Tray & Startup**.
+
 | Dark (`libadwaita`) | Light (`libadwaita`) |
 | :---: | :---: |
 | ![Settings Dark](imgs/settings-dark.png) | ![Settings Light](imgs/settings-light.png) |
@@ -72,7 +75,7 @@ librepods-core
 
 Runtime & build dependencies:
 - **Rust toolchain:** current stable (`edition = "2024"`)
-- **GTK4** (`>= 4.14`) and **libadwaita** (`>= 1.5`; `>= 1.6` recommended for full `:root` CSS theme variables)
+- **GTK4** (`>= 4.14`) and **libadwaita** (`>= 1.5`)
 - **BlueZ** (running `bluetoothd`)
 - **D-Bus** development library (`dbus-1`)
 - **PulseAudio** client library (`libpulse`; works with PipeWire via `pipewire-pulse`)
@@ -126,7 +129,7 @@ cargo test --workspace --manifest-path linux/Cargo.toml
 
 ### Configuration & Data Paths
 
-- Settings: `$XDG_CONFIG_HOME/librepods/app_settings.json` (defaults to `~/.config/librepods/app_settings.json`, automatically migrates legacy `$XDG_DATA_HOME/librepods/app_settings.json`)
+- Settings: `$XDG_CONFIG_HOME/librepods/app_settings.json` (stores `tray_text_mode` and `stem_control`; any legacy `theme` field is ignored; automatically migrates legacy `$XDG_DATA_HOME/librepods/app_settings.json`)
 - Cached devices: `$XDG_DATA_HOME/librepods/devices.json`
 - Launch at Login entry: `$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop` (uses `$APPIMAGE` when running from an AppImage)
 
