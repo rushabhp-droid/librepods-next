@@ -1,4 +1,3 @@
-use dbus::arg::RefArg;
 use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use libpulse_binding::callbacks::ListResult;
@@ -958,8 +957,11 @@ fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
     while op.get_state() == OperationState::Running {
         mainloop.iterate(false);
     }
+    drop(op);
     mainloop.quit(Retval(0));
-    Rc::try_unwrap(cards).unwrap().into_inner()
+    Rc::try_unwrap(cards)
+        .map(RefCell::into_inner)
+        .unwrap_or_else(|rc| rc.borrow().clone())
 }
 
 fn get_sink_volume_percent_by_name_sync(sink_name: &str) -> Option<u32> {
@@ -1034,8 +1036,7 @@ pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
     if let Some(info) = sink_info.borrow().as_ref() {
         let channels = info.volume.len();
         let mut new_volumes = ChannelVolumes::default();
-        let raw =
-            (((target_volume as f64) / 100.0) * Volume::NORMAL.0.as_f64().unwrap()).round() as u32;
+        let raw = (((target_volume as f64) / 100.0) * (Volume::NORMAL.0 as f64)).round() as u32;
         new_volumes.set(channels, Volume(raw));
 
         let op = introspector.set_sink_volume_by_name(sink_name, &new_volumes, None);

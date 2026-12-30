@@ -3,6 +3,9 @@ name = "librepods-media"
 version = "0.1.0"
 edition = "2024"
 
+[lints]
+workspace = true
+
 [dependencies]
 dbus = "0.9.10"
 libpulse-binding = "2.30.1"

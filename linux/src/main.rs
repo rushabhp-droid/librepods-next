@@ -56,19 +56,16 @@ fn main() {
     }
 
     let log_level = if args.debug { "debug" } else { "info" };
-    if env::var("RUST_LOG").is_err() {
-        unsafe {
-            env::set_var(
-                "RUST_LOG",
-                log_level.to_owned()
-                    + &format!(
-                        ",zbus=warn,librepods_bluetooth::le={}",
-                        if args.le_debug { "debug" } else { "info" }
-                    ),
-            )
-        };
-    }
-    env_logger::init();
+    let default_filter = format!(
+        "{log_level},zbus=warn,librepods_bluetooth::le={}",
+        if args.le_debug { "debug" } else { "info" }
+    );
+    let mut logger = env_logger::Builder::new();
+    match env::var("RUST_LOG") {
+        Ok(val) => logger.parse_filters(&val),
+        Err(_) => logger.parse_filters(&default_filter),
+    };
+    logger.init();
 
     let app_settings = AppSettings::load();
     let stem_control = Arc::new(AtomicBool::new(app_settings.stem_control));

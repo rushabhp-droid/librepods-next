@@ -124,6 +124,7 @@ impl EldDecoder {
         if info.is_null() {
             return Ok(());
         }
+        // SAFETY: `info` was checked for non-null above and stays valid until the next decoder call or close.
         let (frame_size, num_channels) = unsafe { ((*info).frame_size, (*info).num_channels) };
         let sample_count = (frame_size.max(0) as usize)
             .saturating_mul(num_channels.max(0) as usize)

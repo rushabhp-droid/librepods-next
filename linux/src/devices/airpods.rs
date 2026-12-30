@@ -8,7 +8,7 @@ use librepods_core::protocol_types::{
 use librepods_media::{MediaController, MicStreamController};
 use librepods_ui::messages::BluetoothUIMessage;
 use librepods_ui::tray::MyTray;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
@@ -117,11 +117,17 @@ impl AirPodsDevice {
                     "No battery data received yet, retrying AirPods handshake/notifications (attempt {}/4)",
                     attempt
                 );
-                let _ = aacp_retry.send_handshake().await;
+                if let Err(e) = aacp_retry.send_handshake().await {
+                    warn!("AirPods handshake retry failed: {e}");
+                }
                 sleep(Duration::from_millis(250)).await;
-                let _ = aacp_retry.send_set_feature_flags_packet().await;
+                if let Err(e) = aacp_retry.send_set_feature_flags_packet().await {
+                    warn!("AirPods feature flags retry failed: {e}");
+                }
                 sleep(Duration::from_millis(250)).await;
-                let _ = aacp_retry.send_notification_request().await;
+                if let Err(e) = aacp_retry.send_notification_request().await {
+                    warn!("AirPods notification request retry failed: {e}");
+                }
             }
         });
 

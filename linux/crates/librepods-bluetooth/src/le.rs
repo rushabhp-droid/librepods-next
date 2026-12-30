@@ -108,9 +108,8 @@ pub async fn start_le_monitor(
                     if device_data.type_ == DeviceType::AirPods
                         && let Some(DeviceInformation::AirPods(info)) = &device_data.information
                         && let Ok(irk_bytes) = hex::decode(&info.le_keys.irk)
-                        && irk_bytes.len() == 16
+                        && let Ok(irk) = <[u8; 16]>::try_from(irk_bytes.as_slice())
                     {
-                        let irk: [u8; 16] = irk_bytes.as_slice().try_into().unwrap();
                         debug!(
                             "Verifying RPA {} for airpods MAC {} with IRK {}",
                             addr_str, airpods_mac, info.le_keys.irk
@@ -140,12 +139,14 @@ pub async fn start_le_monitor(
                 && let Some(device_data) = all_devices.get(mac)
                 && let Some(DeviceInformation::AirPods(info)) = &device_data.information
                 && let Ok(enc_key_bytes) = hex::decode(&info.le_keys.enc_key)
-                && enc_key_bytes.len() == 16
+                && let Ok(enc_key) = <[u8; 16]>::try_from(enc_key_bytes.as_slice())
             {
-                matched_enc_key = Some(enc_key_bytes.as_slice().try_into().unwrap());
+                matched_enc_key = Some(enc_key);
             }
 
-            if matched_airpods_mac.is_some() && watched_macs.insert(addr) {
+            if let Some(airpods_mac) = matched_airpods_mac
+                && watched_macs.insert(addr)
+            {
                 let mut events = dev.events().await?;
                 let battery_tx_clone = battery_tx.clone();
                 let connecting_macs_clone = Arc::clone(&connecting_macs);
@@ -159,14 +160,15 @@ pub async fn start_le_monitor(
                                     && let Some(apple_data) = data.get(&76)
                                     && apple_data.len() > 20
                                 {
-                                    let last_16: [u8; 16] =
-                                        apple_data[apple_data.len() - 16..].try_into().unwrap();
+                                    let Ok(last_16) =
+                                        <[u8; 16]>::try_from(&apple_data[apple_data.len() - 16..])
+                                    else {
+                                        continue;
+                                    };
                                     let decrypted = decrypt_with_cipher(cipher, &last_16);
                                     debug!(
                                         "Decrypted data from airpods_mac {}: {}",
-                                        matched_airpods_mac
-                                            .as_ref()
-                                            .unwrap_or(&"unknown".to_string()),
+                                        airpods_mac,
                                         hex::encode(decrypted)
                                     );
 
@@ -180,18 +182,23 @@ pub async fn start_le_monitor(
                                                 .and_then(|s| serde_json::from_str(&s).ok())
                                                 .unwrap_or_default();
                                         let auto_connect = preferences
-                                            .get(matched_airpods_mac.as_ref().unwrap())
+                                            .get(&airpods_mac)
                                             .and_then(|prefs| prefs.get("autoConnect"))
                                             .copied()
                                             .unwrap_or(true);
                                         debug!(
                                             "Auto-connect preference for {}: {}",
-                                            matched_airpods_mac.as_ref().unwrap(),
-                                            auto_connect
+                                            airpods_mac, auto_connect
                                         );
                                         if auto_connect {
-                                            let real_address =
-                                                Address::from_str(&addr_str).unwrap();
+                                            let Ok(real_address) = Address::from_str(&addr_str)
+                                            else {
+                                                debug!(
+                                                    "Invalid Bluetooth address for {}: {}",
+                                                    airpods_mac, addr_str
+                                                );
+                                                continue;
+                                            };
                                             let should_connect = {
                                                 let mut cm = connecting_macs_clone.lock().await;
                                                 cm.insert(real_address)
@@ -199,19 +206,19 @@ pub async fn start_le_monitor(
                                             if !should_connect {
                                                 info!(
                                                     "Already connecting to {}, skipping duplicate attempt.",
-                                                    matched_airpods_mac.as_ref().unwrap()
+                                                    airpods_mac
                                                 );
                                                 continue;
                                             }
                                             info!(
                                                 "AirPods are disconnected, attempting to connect to {}",
-                                                matched_airpods_mac.as_ref().unwrap()
+                                                airpods_mac
                                             );
                                             // call bluetoothctl connect <mac> for now, I don't know why bluer connect isn't working
                                             let output =
                                                 tokio::process::Command::new("bluetoothctl")
                                                     .arg("connect")
-                                                    .arg(matched_airpods_mac.as_ref().unwrap())
+                                                    .arg(&airpods_mac)
                                                     .output()
                                                     .await;
                                             connecting_macs_clone
@@ -223,23 +230,21 @@ pub async fn start_le_monitor(
                                                     if output.status.success() {
                                                         info!(
                                                             "Successfully connected to AirPods {}",
-                                                            matched_airpods_mac.as_ref().unwrap()
+                                                            airpods_mac
                                                         );
                                                     } else {
                                                         let stderr =
                                                             String::from_utf8_lossy(&output.stderr);
                                                         info!(
                                                             "Failed to connect to AirPods {}: {}",
-                                                            matched_airpods_mac.as_ref().unwrap(),
-                                                            stderr
+                                                            airpods_mac, stderr
                                                         );
                                                     }
                                                 }
                                                 Err(e) => {
                                                     info!(
                                                         "Failed to execute bluetoothctl to connect to AirPods {}: {}",
-                                                        matched_airpods_mac.as_ref().unwrap(),
-                                                        e
+                                                        airpods_mac, e
                                                     );
                                                 }
                                             }
