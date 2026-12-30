@@ -3,7 +3,7 @@ use ksni::Handle;
 use librepods_bluetooth::aacp::AACPManager;
 use librepods_core::models::{AirPodsCapabilities, DeviceInformation};
 use librepods_core::protocol_types::{
-    AACPEvent, ControlCommandIdentifiers, ProximityKeyType, StemPressType,
+    AACPEvent, BatteryComponent, ControlCommandIdentifiers, ProximityKeyType, StemPressType,
 };
 use librepods_media::{MediaController, MicStreamController};
 use librepods_ui::messages::BluetoothUIMessage;
@@ -11,17 +11,22 @@ use librepods_ui::tray::MyTray;
 use log::{debug, error, info, warn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep};
 
 pub struct AirPodsDevice {
     #[allow(dead_code)]
     pub mac_address: Address,
     pub aacp_manager: AACPManager,
-    // pub att_manager: ATTManager,
     #[allow(dead_code)]
-    pub media_controller: Arc<Mutex<MediaController>>,
-    // pub command_tx: Option<tokio::sync::mpsc::UnboundedSender<(ControlCommandIdentifiers, Vec<u8>)>>,
+    pub media_controller: MediaController,
+    tasks: JoinSet<()>,
+}
+
+impl Drop for AirPodsDevice {
+    fn drop(&mut self) {
+        self.tasks.abort_all();
+    }
 }
 
 impl AirPodsDevice {
@@ -30,13 +35,10 @@ impl AirPodsDevice {
         tray_handle: Option<Handle<MyTray>>,
         ui_tx: tokio::sync::mpsc::UnboundedSender<BluetoothUIMessage>,
         stem_control: Arc<AtomicBool>,
-    ) -> Self {
+    ) -> bluer::Result<Self> {
         info!("Creating new AirPodsDevice for {}", mac_address);
         let mut aacp_manager = AACPManager::new();
-        aacp_manager.connect(mac_address).await;
-
-        // let mut att_manager = ATTManager::new();
-        // att_manager.connect(mac_address).await.expect("Failed to connect ATT");
+        aacp_manager.connect(mac_address).await?;
 
         if let Some(handle) = &tray_handle {
             handle
@@ -83,7 +85,7 @@ impl AirPodsDevice {
 
         info!("Requesting Proximity Keys: IRK and ENC_KEY");
         if let Err(e) = aacp_manager
-            .send_proximity_keys_request(vec![ProximityKeyType::Irk, ProximityKeyType::EncKey])
+            .send_proximity_keys_request(&[ProximityKeyType::Irk, ProximityKeyType::EncKey])
             .await
         {
             error!("Failed to request proximity keys: {}", e);
@@ -100,10 +102,12 @@ impl AirPodsDevice {
             }
         }
 
+        let mut tasks = JoinSet::new();
+
         // Retry handshake + notification request if AirPods didn't respond with battery data
         // (can happen right after a quick restart / half-open L2CAP session).
         let aacp_retry = aacp_manager.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             for attempt in 1..=4 {
                 sleep(Duration::from_millis(1500)).await;
                 let has_battery = {
@@ -151,10 +155,7 @@ impl AirPodsDevice {
             }
         };
 
-        let media_controller = Arc::new(Mutex::new(MediaController::new(
-            mac_address.to_string(),
-            local_mac.clone(),
-        )));
+        let media_controller = MediaController::new(mac_address.to_string(), local_mac.clone());
         let mc_clone = media_controller.clone();
         if let Some(handle) = &tray_handle {
             let cmd_tx = command_tx.clone();
@@ -169,7 +170,7 @@ impl AirPodsDevice {
 
         let aacp_for_mic = aacp_manager.clone();
         let tray_for_mic = tray_handle.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut mic_controller = MicStreamController::new();
             while let Some(enable) = mic_toggle_rx.recv().await {
                 if enable {
@@ -211,7 +212,7 @@ impl AirPodsDevice {
         });
 
         let aacp_manager_clone = aacp_manager.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some((id, value)) = command_rx.recv().await {
                 if let Err(e) = aacp_manager_clone.send_control_command(id, &value).await {
                     log::error!("Failed to send control command: {}", e);
@@ -219,12 +220,9 @@ impl AirPodsDevice {
             }
         });
 
-        let mc_listener = media_controller.lock().await;
-        let aacp_manager_clone_listener = aacp_manager.clone();
-        mc_listener
-            .start_playback_listener(aacp_manager_clone_listener, command_tx.clone())
+        media_controller
+            .start_playback_listener(aacp_manager.clone(), command_tx.clone())
             .await;
-        drop(mc_listener);
 
         let (listening_mode_tx, mut listening_mode_rx) = tokio::sync::mpsc::unbounded_channel();
         aacp_manager
@@ -234,12 +232,15 @@ impl AirPodsDevice {
             )
             .await;
         let tray_handle_clone = tray_handle.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(value) = listening_mode_rx.recv().await {
+                let Some(&mode) = value.first() else {
+                    continue;
+                };
                 if let Some(handle) = &tray_handle_clone {
                     handle
                         .update(|tray: &mut MyTray| {
-                            tray.listening_mode = Some(value[0]);
+                            tray.listening_mode = Some(mode);
                         })
                         .await;
                 }
@@ -251,12 +252,15 @@ impl AirPodsDevice {
             .subscribe_to_control_command(ControlCommandIdentifiers::AllowOffOption, allow_off_tx)
             .await;
         let tray_handle_clone = tray_handle.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(value) = allow_off_rx.recv().await {
+                let Some(&opt) = value.first() else {
+                    continue;
+                };
                 if let Some(handle) = &tray_handle_clone {
                     handle
                         .update(|tray: &mut MyTray| {
-                            tray.allow_off_option = Some(value[0]);
+                            tray.allow_off_option = Some(opt);
                         })
                         .await;
                 }
@@ -272,12 +276,15 @@ impl AirPodsDevice {
             )
             .await;
         let tray_handle_clone = tray_handle.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(value) = conversation_detect_rx.recv().await {
+                let Some(&flag) = value.first() else {
+                    continue;
+                };
                 if let Some(handle) = &tray_handle_clone {
                     handle
                         .update(|tray: &mut MyTray| {
-                            tray.conversation_detect_enabled = Some(value[0] == 0x01);
+                            tray.conversation_detect_enabled = Some(flag == 0x01);
                         })
                         .await;
                 }
@@ -292,14 +299,13 @@ impl AirPodsDevice {
             )
             .await;
         let mc_clone_owns = media_controller.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(value) = owns_connection_rx.recv().await {
                 let owns = value.first().copied().unwrap_or(0) != 0;
                 if !owns {
                     info!("Lost ownership, pausing media and disconnecting audio");
-                    let controller = mc_clone_owns.lock().await;
-                    controller.pause_all_media().await;
-                    controller.deactivate_a2dp_profile().await;
+                    mc_clone_owns.pause_all_media().await;
+                    mc_clone_owns.deactivate_a2dp_profile().await;
                 }
             }
         });
@@ -308,7 +314,7 @@ impl AirPodsDevice {
         let local_mac_events = local_mac.clone();
         let ui_tx_clone = ui_tx.clone();
         let command_tx_clone = command_tx.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(event) = rx.recv().await {
                 let event_clone = event.clone();
                 match event {
@@ -317,14 +323,11 @@ impl AirPodsDevice {
                             "Received EarDetection event: old_status={:?}, new_status={:?}",
                             old_status, new_status
                         );
-                        let controller = mc_clone.lock().await;
                         debug!(
                             "Calling handle_ear_detection with old_status: {:?}, new_status: {:?}",
                             old_status, new_status
                         );
-                        controller
-                            .handle_ear_detection(old_status, new_status)
-                            .await;
+                        mc_clone.handle_ear_detection(old_status, new_status).await;
                     }
                     AACPEvent::BatteryInfo(battery_info) => {
                         debug!("Received BatteryInfo event: {:?}", battery_info);
@@ -332,24 +335,23 @@ impl AirPodsDevice {
                             handle
                                 .update(|tray: &mut MyTray| {
                                     for b in &battery_info {
-                                        match b.component as u8 {
-                                            0x01 => {
+                                        match b.component {
+                                            BatteryComponent::Headphone => {
                                                 tray.battery_headphone = Some(b.level);
                                                 tray.battery_headphone_status = Some(b.status);
                                             }
-                                            0x02 => {
+                                            BatteryComponent::Right => {
                                                 tray.battery_r = Some(b.level);
                                                 tray.battery_r_status = Some(b.status);
                                             }
-                                            0x04 => {
+                                            BatteryComponent::Left => {
                                                 tray.battery_l = Some(b.level);
                                                 tray.battery_l_status = Some(b.status);
                                             }
-                                            0x08 => {
+                                            BatteryComponent::Case => {
                                                 tray.battery_c = Some(b.level);
                                                 tray.battery_c_status = Some(b.status);
                                             }
-                                            _ => {}
                                         }
                                     }
                                 })
@@ -373,8 +375,7 @@ impl AirPodsDevice {
                     }
                     AACPEvent::ConversationalAwareness(status) => {
                         debug!("Received ConversationalAwareness event: {}", status);
-                        let controller = mc_clone.lock().await;
-                        controller.handle_conversational_awareness(status).await;
+                        mc_clone.handle_conversational_awareness(status).await;
                     }
                     AACPEvent::ConnectedDevices(old_devices, new_devices) => {
                         let local_mac = local_mac_events.clone();
@@ -423,22 +424,20 @@ impl AirPodsDevice {
                         );
                         let _ = command_tx_clone
                             .send((ControlCommandIdentifiers::OwnsConnection, vec![0x00]));
-                        let controller = mc_clone.lock().await;
-                        controller.pause_all_media().await;
-                        controller.deactivate_a2dp_profile().await;
+                        mc_clone.pause_all_media().await;
+                        mc_clone.deactivate_a2dp_profile().await;
                     }
                     AACPEvent::StemPress(press_type, bud_type) => {
                         info!("Received Stem Press: {:?} on {:?}", press_type, bud_type);
                         if stem_control.load(Ordering::Relaxed) {
-                            let controller = mc_clone.lock().await;
                             match press_type {
                                 StemPressType::DoublePress => {
                                     info!("Double press detected, skipping to next track");
-                                    controller.next_track().await;
+                                    mc_clone.next_track().await;
                                 }
                                 StemPressType::TriplePress => {
                                     info!("Triple press detected, going to previous track");
-                                    controller.previous_track().await;
+                                    mc_clone.previous_track().await;
                                 }
                                 _ => {
                                     debug!("Unhandled stem press type: {:?}", press_type);
@@ -457,10 +456,10 @@ impl AirPodsDevice {
                                     Some(DeviceInformation::AirPods(info)) => {
                                         let supports_mic = info
                                             .version3
-                                            .chars()
+                                            .split('.')
                                             .next()
-                                            .and_then(|c| c.to_digit(10))
-                                            .is_some_and(|d| d >= 8);
+                                            .and_then(|s| s.parse::<u32>().ok())
+                                            .is_some_and(|v| v >= 8);
                                         Some((
                                             AirPodsCapabilities::for_model_number(
                                                 &info.model_number,
@@ -496,12 +495,11 @@ impl AirPodsDevice {
             }
         });
 
-        AirPodsDevice {
+        Ok(AirPodsDevice {
             mac_address,
             aacp_manager,
-            // att_manager,
             media_controller,
-            // command_tx: Some(command_tx.clone()),
-        }
+            tasks,
+        })
     }
 }

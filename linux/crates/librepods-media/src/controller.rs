@@ -915,7 +915,13 @@ fn pulse_connect() -> Option<(Mainloop, Context)> {
         .connect(None, ContextFlagSet::NOAUTOSPAWN, None)
         .ok()?;
     loop {
-        mainloop.iterate(false);
+        if matches!(
+            mainloop.iterate(true),
+            libpulse_binding::mainloop::standard::IterateResult::Err(_)
+                | libpulse_binding::mainloop::standard::IterateResult::Quit(_)
+        ) {
+            return None;
+        }
         match context.get_state() {
             libpulse_binding::context::State::Ready => break,
             libpulse_binding::context::State::Failed
@@ -955,7 +961,7 @@ fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
     });
 
     while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
+        mainloop.iterate(true);
     }
     drop(op);
     mainloop.quit(Retval(0));
@@ -981,7 +987,7 @@ fn get_sink_volume_percent_by_name_sync(sink_name: &str) -> Option<u32> {
         }
     });
     while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
+        mainloop.iterate(true);
     }
     mainloop.quit(Retval(0));
 
@@ -1004,7 +1010,7 @@ fn set_card_profile_sync(card_index: u32, profile_name: &str) -> bool {
     let mut introspector = context.introspect();
     let op = introspector.set_card_profile_by_index(card_index, profile_name, None);
     while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
+        mainloop.iterate(true);
     }
     mainloop.quit(Retval(0));
     true
@@ -1030,7 +1036,7 @@ pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
         }
     });
     while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
+        mainloop.iterate(true);
     }
 
     if let Some(info) = sink_info.borrow().as_ref() {
@@ -1041,7 +1047,7 @@ pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
 
         let op = introspector.set_sink_volume_by_name(sink_name, &new_volumes, None);
         while op.get_state() == OperationState::Running {
-            mainloop.iterate(false);
+            mainloop.iterate(true);
         }
         mainloop.quit(Retval(0));
         true
@@ -1074,7 +1080,7 @@ async fn get_sink_name_by_mac(mac: &str) -> Option<String> {
             }
         });
         while op.get_state() == OperationState::Running {
-            mainloop.iterate(false);
+            mainloop.iterate(true);
         }
         mainloop.quit(Retval(0));
 

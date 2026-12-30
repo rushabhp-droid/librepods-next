@@ -55,7 +55,7 @@ unsafe extern "C" {
     fn aacDecoder_Close(self_: *mut AacDecoder);
 }
 
-/// Decodes raw AirPods AAC-ELD access units (64 kHz mono) into signed 16-bit PCM samples.
+/// Decodes raw AirPods AAC-ELD access units (48 kHz mono) into signed 16-bit PCM samples.
 pub struct EldDecoder {
     handle: *mut AacDecoder,
     pcm_buf: Vec<i16>,
@@ -150,6 +150,7 @@ pub struct VirtualMic {
     source_module_id: Option<String>,
     pacat: Option<Child>,
     stdin: Option<ChildStdin>,
+    pcm_bytes: Vec<u8>,
 }
 
 impl VirtualMic {
@@ -235,6 +236,7 @@ impl VirtualMic {
             source_module_id,
             pacat: Some(pacat),
             stdin,
+            pcm_bytes: Vec::with_capacity(MAX_PCM_SAMPLES * 2),
         })
     }
 
@@ -242,11 +244,12 @@ impl VirtualMic {
         let Some(ref mut stdin) = self.stdin else {
             return Ok(());
         };
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        self.pcm_bytes.clear();
+        self.pcm_bytes.reserve(samples.len() * 2);
         for &s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
+            self.pcm_bytes.extend_from_slice(&s.to_le_bytes());
         }
-        stdin.write_all(&bytes)
+        stdin.write_all(&self.pcm_bytes)
     }
 }
 
@@ -274,7 +277,7 @@ fn unload_module(id: &str) {
 /// Runs AAC-ELD decoding and virtual microphone output on a dedicated OS thread.
 pub struct MicStreamController {
     running: Arc<AtomicBool>,
-    frame_tx: Option<mpsc::UnboundedSender<MicrophoneFrame>>,
+    frame_tx: Option<mpsc::Sender<MicrophoneFrame>>,
 }
 
 impl MicStreamController {
@@ -289,7 +292,7 @@ impl MicStreamController {
         self.running.load(Ordering::Relaxed)
     }
 
-    pub fn start(&mut self) -> Result<mpsc::UnboundedSender<MicrophoneFrame>, String> {
+    pub fn start(&mut self) -> Result<mpsc::Sender<MicrophoneFrame>, String> {
         if self.is_running()
             && let Some(ref tx) = self.frame_tx
         {
@@ -299,7 +302,7 @@ impl MicStreamController {
         let mut decoder = EldDecoder::new()?;
         let mut virtual_mic = VirtualMic::start()?;
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<MicrophoneFrame>();
+        let (tx, mut rx) = mpsc::channel::<MicrophoneFrame>(64);
         let running = Arc::clone(&self.running);
         running.store(true, Ordering::Relaxed);
 

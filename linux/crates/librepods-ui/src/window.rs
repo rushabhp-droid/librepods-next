@@ -1,7 +1,7 @@
 use crate::airpods::{
     AirPodsCallbacks, AirPodsView, RemoveFn, RenameFn, SendCmdFn, SendDebouncedFn,
 };
-use crate::components::{LinkedSelector, info_row, rail_button, short_device_label};
+use crate::components::{info_row, rail_button, short_device_label};
 use crate::messages::BluetoothUIMessage;
 use crate::nothing::NothingView;
 use crate::style;
@@ -20,7 +20,7 @@ use librepods_core::models::{
     AirPodsState, DeviceData, DeviceState, DeviceType, NothingAncMode, NothingState,
 };
 use librepods_core::protocol_types::{AACPEvent, ControlCommandIdentifiers, ControlCommandStatus};
-use librepods_core::settings::{AppSettings, MyTheme, load_devices_map, save_devices_map};
+use librepods_core::settings::{AppSettings, load_devices_map, save_devices_map};
 use log::{debug, error};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -74,7 +74,7 @@ impl UiState {
                     .get(&mac)
                     .ok_or_else(|| format!("Device {} is not available", mac))?;
                 let aacp = dev
-                    .get_aacp()
+                    .aacp()
                     .ok_or_else(|| format!("AACP manager unavailable for {}", mac))?;
                 drop(guard);
                 aacp.send_control_command(id, &payload)
@@ -292,7 +292,7 @@ impl UiState {
                                 .get(&m)
                                 .ok_or_else(|| format!("Device {} is not available", m))?;
                             let aacp = dev
-                                .get_aacp()
+                                .aacp()
                                 .ok_or_else(|| format!("AACP manager unavailable for {}", m))?;
                             drop(guard);
                             aacp.send_rename_packet(&name)
@@ -367,7 +367,7 @@ impl UiState {
                                 .get(&m)
                                 .ok_or_else(|| format!("Device {} is not available", m))?;
                             let att = dev
-                                .get_att()
+                                .att()
                                 .ok_or_else(|| format!("ATT manager unavailable for {}", m))?;
                             drop(guard);
                             att.write(
@@ -506,7 +506,7 @@ impl UiState {
                                 .unwrap_or_else(|| "AirPods".to_string());
                             let ap_state = if let Ok(managers) = st.device_managers.try_read()
                                 && let Some(dev) = managers.get(&mac)
-                                && let Some(aacp) = dev.get_aacp()
+                                && let Some(aacp) = dev.aacp()
                                 && let Ok(state) = aacp.state.try_lock()
                             {
                                 AirPodsState::from_control_commands(
@@ -721,7 +721,7 @@ pub fn start_ui(
 
     app.connect_activate(move |app| {
         let hold_guard = app.hold();
-        style::apply_theme(app_settings.theme);
+        style::apply_styles();
 
         let toast_overlay = adw::ToastOverlay::new();
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -809,13 +809,9 @@ pub fn start_ui(
         // ── Settings Page (AdwPreferencesPage) ──────────────────────
         let settings_page = adw::PreferencesPage::new();
         let appearance_group = adw::PreferencesGroup::builder()
-            .title("Appearance &amp; Tray")
+            .title("Tray &amp; Startup")
             .build();
 
-        let theme_row = adw::ActionRow::builder()
-            .title("Theme")
-            .subtitle("Switch between dark and light appearance.")
-            .build();
         let tray_row = adw::SwitchRow::builder()
             .title("Show Battery Percentage in Tray")
             .subtitle("Display numeric text in the tray icon instead of a ring gauge.")
@@ -856,7 +852,6 @@ pub fn start_ui(
         about_group.add(&plat_row);
         about_group.add(&vid_row);
 
-        appearance_group.add(&theme_row);
         appearance_group.add(&tray_row);
         appearance_group.add(&autostart_row);
         settings_page.add(&appearance_group);
@@ -912,22 +907,6 @@ pub fn start_ui(
             add_device_list: None,
             _hold: hold_guard,
         }));
-
-        // Wire Theme segmented control
-        let rc_theme = ui_state.clone();
-        let theme_selector = LinkedSelector::new(
-            MyTheme::ALL,
-            app_settings.theme,
-            MyTheme::label,
-            false,
-            move |theme| {
-                style::apply_theme(theme);
-                let mut st = rc_theme.borrow_mut();
-                st.settings.theme = theme;
-                st.settings.save();
-            },
-        );
-        theme_row.add_suffix(&theme_selector.widget);
 
         // Wire tray text mode toggle
         let rc_tray = ui_state.clone();

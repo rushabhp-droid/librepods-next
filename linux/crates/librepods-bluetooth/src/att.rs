@@ -39,14 +39,20 @@ pub enum ATTCCCDHandles {
     HearingAid = ATTHandles::AirPodsHearingAid as u16 + 1,
 }
 
-impl From<ATTHandles> for ATTCCCDHandles {
-    fn from(handle: ATTHandles) -> Self {
+impl TryFrom<ATTHandles> for ATTCCCDHandles {
+    type Error = Error;
+
+    fn try_from(handle: ATTHandles) -> std::result::Result<Self, Self::Error> {
         match handle {
-            ATTHandles::AirPodsTransparency => ATTCCCDHandles::Transparency,
-            ATTHandles::AirPodsLoudSoundReduction => ATTCCCDHandles::LoudSoundReduction,
-            ATTHandles::AirPodsHearingAid => ATTCCCDHandles::HearingAid,
-            ATTHandles::NothingEverything => panic!("No CCCD for NothingEverything handle"), // we don't request it
-            ATTHandles::NothingEverythingRead => panic!("No CCD for NothingEverythingRead handle"), // it sends notifications without CCCD
+            ATTHandles::AirPodsTransparency => Ok(ATTCCCDHandles::Transparency),
+            ATTHandles::AirPodsLoudSoundReduction => Ok(ATTCCCDHandles::LoudSoundReduction),
+            ATTHandles::AirPodsHearingAid => Ok(ATTCCCDHandles::HearingAid),
+            ATTHandles::NothingEverything | ATTHandles::NothingEverythingRead => {
+                Err(Error::from(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("No CCCD exists for ATT handle {handle:?}"),
+                )))
+            }
         }
     }
 }
@@ -159,7 +165,8 @@ impl ATTManager {
 
     #[allow(dead_code)]
     pub async fn enable_notifications(&self, handle: ATTHandles) -> Result<()> {
-        self.write_cccd(handle.into(), &[0x01, 0x00]).await
+        let cccd = ATTCCCDHandles::try_from(handle)?;
+        self.write_cccd(cccd, &[0x01, 0x00]).await
     }
 
     #[allow(dead_code)]
@@ -193,8 +200,11 @@ impl ATTManager {
     }
 
     async fn send_packet(&self, data: &[u8]) -> Result<()> {
-        let state = self.state.lock().await;
-        if let Some(sender) = &state.sender {
+        let sender = {
+            let state = self.state.lock().await;
+            state.sender.clone()
+        };
+        if let Some(sender) = sender {
             sender.send(data.to_vec()).await.map_err(|e| {
                 error!("Failed to send packet to channel: {}", e);
                 Error::from(std::io::Error::new(
@@ -249,7 +259,11 @@ async fn recv_thread(manager: ATTManager, sp: Arc<SeqPacket>) {
                     continue;
                 }
                 if data[0] == OPCODE_HANDLE_VALUE_NTF {
-                    // Notification
+                    // Notification requires opcode + 2-byte handle
+                    if data.len() < 3 {
+                        debug!("Truncated ATT notification: {}", hex::encode(data));
+                        continue;
+                    }
                     let handle = (data[1] as u16) | ((data[2] as u16) << 8);
                     let value = data[3..].to_vec();
                     let state = manager.state.lock().await;
@@ -284,4 +298,19 @@ async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
         debug!("Sent {} bytes: {}", data.len(), hex::encode(&data));
     }
     info!("send thread finished.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_from_att_handle_rejects_nothing_handles() {
+        assert_eq!(
+            ATTCCCDHandles::try_from(ATTHandles::AirPodsTransparency).unwrap(),
+            ATTCCCDHandles::Transparency
+        );
+        assert!(ATTCCCDHandles::try_from(ATTHandles::NothingEverything).is_err());
+        assert!(ATTCCCDHandles::try_from(ATTHandles::NothingEverythingRead).is_err());
+    }
 }

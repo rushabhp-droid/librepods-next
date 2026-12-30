@@ -44,7 +44,7 @@ Native Linux desktop application for controlling Apple AirPods (and experimental
 - **Audio & Calls:** Conversational Awareness, Personalized Volume, Volume Swipe, Mic Mode, Call Management, Ear Detection, Automatic Connection, Sleep Detection, In-Case Tone, and Hearing Aid toggles (hardware/model dependent).
 - **Media Integration:** Automatic pause/resume on ear detection, A2DP profile switching, Conversational Awareness volume ducking, and stem double/triple-press track controls via MPRIS/PulseAudio.
 - **High-Quality Mic (AAC-ELD, experimental):** Tray toggle for AirPods `0x58` microphone streaming decoded via `libfdk-aac` (48 kHz mono) into a virtual PulseAudio/PipeWire-Pulse source (`LibrePods_AirPods_Mic`). Gated on firmware major version `>= 8` (AirPods 3 on `6.x` does not support `0x58`).
-- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI with default `libadwaita` dark and light themes, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
+- **Desktop Integration:** Native GTK4 + `libadwaita` navigation-rail UI following the system color scheme, device renaming, `ksni` StatusNotifierItem tray, and **Launch at Login** via XDG autostart (`$XDG_CONFIG_HOME/autostart/me.rushabhp.librepods.desktop`).
 
 ## Workspace Architecture
 
@@ -264,7 +264,6 @@ programs.librepods = {
 
   # Optional: omit (leave null) to keep ~/.config/librepods/app_settings.json writable from the GUI
   settings = {
-    theme = "Dark";        # "Dark" or "Light" (default libadwaita)
     tray_text_mode = true;
     stem_control = true;
   };

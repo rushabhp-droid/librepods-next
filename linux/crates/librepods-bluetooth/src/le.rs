@@ -6,9 +6,9 @@ use bluer::{Address, Session};
 use futures::StreamExt;
 use hex;
 use librepods_core::crypto::ah;
-use librepods_core::models::{DeviceData, DeviceInformation, DeviceType};
+use librepods_core::models::{DeviceInformation, DeviceType};
 use librepods_core::protocol_types::{BatteryStatus, LeBatteryUpdate};
-use librepods_core::settings::{get_devices_path, get_preferences_path};
+use librepods_core::settings::{get_preferences_path, load_devices_map};
 use log::{debug, info};
 use serde_json;
 use std::collections::{HashMap, HashSet};
@@ -55,10 +55,7 @@ pub async fn start_le_monitor(
     let adapter = session.default_adapter().await?;
     adapter.set_powered(true).await?;
 
-    let all_devices: HashMap<String, DeviceData> = std::fs::read_to_string(get_devices_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let all_devices = load_devices_map();
 
     let mut verified_macs: HashMap<Address, String> = HashMap::new();
     let mut failed_macs: HashSet<Address> = HashSet::new();

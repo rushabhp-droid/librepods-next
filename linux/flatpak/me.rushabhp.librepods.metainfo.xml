@@ -22,7 +22,7 @@
       <li>Noise control modes (Off, Transparency, Adaptive, and Noise Cancellation) on supported models</li>
       <li>Automatic ear detection with media pause/resume and A2DP profile switching</li>
       <li>Conversational Awareness, Personalized Volume, stem controls, and chime volume where supported</li>
-      <li>Device renaming, model-aware feature gating, native libadwaita dark/light themes, and launch at login</li>
+      <li>Device renaming, model-aware feature gating, native libadwaita styling following the system theme, and launch at login</li>
     </ul>
   </description>
 

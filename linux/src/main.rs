@@ -149,6 +149,8 @@ async fn async_main(
         .filter(|(_, d)| d.type_ == DeviceType::Nothing)
         .map(|(mac, _)| mac.clone())
         .collect();
+    let active_airpods: Arc<RwLock<HashMap<String, AirPodsDevice>>> =
+        Arc::new(RwLock::new(HashMap::new()));
 
     let tray_handle = if no_tray {
         None
@@ -227,25 +229,36 @@ async fn async_main(
                 .await?
                 .unwrap_or_else(|| "Unknown".to_string());
             info!("Found connected AirPods: {}, initializing.", name);
-            let airpods_device = AirPodsDevice::new(
+            match AirPodsDevice::new(
                 device.address(),
                 tray_handle.clone(),
                 ui_tx.clone(),
                 stem_control.clone(),
             )
-            .await;
-
-            let mut managers = device_managers.write().await;
-            let dev_managers = DeviceManagers::with_aacp(airpods_device.aacp_manager.clone());
-            managers
-                .entry(device.address().to_string())
-                .or_insert(dev_managers)
-                .set_aacp(airpods_device.aacp_manager);
-            drop(managers);
-            if let Err(e) = ui_tx.send(BluetoothUIMessage::DeviceConnected(
-                device.address().to_string(),
-            )) {
-                warn!("Failed to send DeviceConnected UI message: {:?}", e);
+            .await
+            {
+                Ok(airpods_device) => {
+                    let addr_str = device.address().to_string();
+                    let mut managers = device_managers.write().await;
+                    let dev_managers =
+                        DeviceManagers::with_aacp(airpods_device.aacp_manager.clone());
+                    managers
+                        .entry(addr_str.clone())
+                        .or_insert(dev_managers)
+                        .set_aacp(airpods_device.aacp_manager.clone());
+                    drop(managers);
+                    // Replacing any prior entry aborts its old tasks via `Drop`.
+                    active_airpods
+                        .write()
+                        .await
+                        .insert(addr_str.clone(), airpods_device);
+                    if let Err(e) = ui_tx.send(BluetoothUIMessage::DeviceConnected(addr_str)) {
+                        warn!("Failed to send DeviceConnected UI message: {:?}", e);
+                    }
+                }
+                Err(e) => {
+                    log::error!("Failed to initialize AirPods {}: {}", name, e);
+                }
             }
         }
         Err(_) => {
@@ -358,6 +371,11 @@ async fn async_main(
                         return true;
                     };
                     if is_connected == 0 {
+                        let active_airpods_rm = active_airpods.clone();
+                        let addr_rm = addr_str.clone();
+                        tokio_handle.spawn(async move {
+                            active_airpods_rm.write().await.remove(&addr_rm);
+                        });
                         if let Err(e) =
                             ui_tx.send(BluetoothUIMessage::DeviceDisconnected(addr_str.clone()))
                         {
@@ -365,49 +383,41 @@ async fn async_main(
                         }
                         return true;
                     }
-                    if managed_devices_mac.contains(&addr_str) {
+                    let current_devices = load_devices_map();
+                    if let Some(entry) = current_devices.get(&addr_str)
+                        && entry.type_ == DeviceType::Nothing
+                    {
                         info!("Managed device connected: {}, initializing", addr_str);
-                        let Some(entry) = devices_list.get(&addr_str) else {
-                            return true;
-                        };
-                        if entry.type_ == DeviceType::Nothing {
-                            let ui_tx_clone = ui_tx.clone();
-                            let device_managers = device_managers.clone();
-                            tokio_handle.spawn(async move {
-                                match devices::nothing::NothingDevice::new(
-                                    addr,
-                                    ui_tx_clone.clone(),
-                                )
+                        let ui_tx_clone = ui_tx.clone();
+                        let device_managers = device_managers.clone();
+                        tokio_handle.spawn(async move {
+                            match devices::nothing::NothingDevice::new(addr, ui_tx_clone.clone())
                                 .await
-                                {
-                                    Ok(dev) => {
-                                        let mut managers = device_managers.write().await;
-                                        let dev_managers =
-                                            DeviceManagers::with_att(dev.att_manager.clone());
-                                        managers
-                                            .entry(addr_str.clone())
-                                            .or_insert(dev_managers)
-                                            .set_att(dev.att_manager);
-                                        drop(managers);
-                                        if let Err(e) = ui_tx_clone.send(
-                                            BluetoothUIMessage::DeviceConnected(addr_str.clone()),
-                                        ) {
-                                            warn!(
-                                                "Failed to send DeviceConnected UI message: {:?}",
-                                                e
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::error!(
-                                            "Failed to initialize Nothing device {}: {}",
-                                            addr_str,
-                                            e
-                                        );
+                            {
+                                Ok(dev) => {
+                                    let mut managers = device_managers.write().await;
+                                    let dev_managers =
+                                        DeviceManagers::with_att(dev.att_manager.clone());
+                                    managers
+                                        .entry(addr_str.clone())
+                                        .or_insert(dev_managers)
+                                        .set_att(dev.att_manager);
+                                    drop(managers);
+                                    if let Err(e) = ui_tx_clone
+                                        .send(BluetoothUIMessage::DeviceConnected(addr_str.clone()))
+                                    {
+                                        warn!("Failed to send DeviceConnected UI message: {:?}", e);
                                     }
                                 }
-                            });
-                        }
+                                Err(e) => {
+                                    log::error!(
+                                        "Failed to initialize Nothing device {}: {}",
+                                        addr_str,
+                                        e
+                                    );
+                                }
+                            }
+                        });
                         return true;
                     }
 
@@ -422,26 +432,39 @@ async fn async_main(
                     let ui_tx_clone = ui_tx.clone();
                     let device_managers = device_managers.clone();
                     let stem_control_clone = stem_control.clone();
+                    let active_airpods_clone = active_airpods.clone();
                     tokio_handle.spawn(async move {
-                        let airpods_device = AirPodsDevice::new(
+                        match AirPodsDevice::new(
                             addr,
                             handle_clone,
                             ui_tx_clone.clone(),
                             stem_control_clone,
                         )
-                        .await;
-                        let mut managers = device_managers.write().await;
-                        let dev_managers =
-                            DeviceManagers::with_aacp(airpods_device.aacp_manager.clone());
-                        managers
-                            .entry(addr_str.clone())
-                            .or_insert(dev_managers)
-                            .set_aacp(airpods_device.aacp_manager);
-                        drop(managers);
-                        if let Err(e) =
-                            ui_tx_clone.send(BluetoothUIMessage::DeviceConnected(addr_str.clone()))
+                        .await
                         {
-                            warn!("Failed to send DeviceConnected UI message: {:?}", e);
+                            Ok(airpods_device) => {
+                                let mut managers = device_managers.write().await;
+                                let dev_managers =
+                                    DeviceManagers::with_aacp(airpods_device.aacp_manager.clone());
+                                managers
+                                    .entry(addr_str.clone())
+                                    .or_insert(dev_managers)
+                                    .set_aacp(airpods_device.aacp_manager.clone());
+                                drop(managers);
+                                // Replacing any prior entry aborts its old tasks via `Drop`.
+                                active_airpods_clone
+                                    .write()
+                                    .await
+                                    .insert(addr_str.clone(), airpods_device);
+                                if let Err(e) = ui_tx_clone
+                                    .send(BluetoothUIMessage::DeviceConnected(addr_str.clone()))
+                                {
+                                    warn!("Failed to send DeviceConnected UI message: {:?}", e);
+                                }
+                            }
+                            Err(e) => {
+                                log::error!("Failed to initialize AirPods {}: {}", addr_str, e);
+                            }
                         }
                     });
                     true

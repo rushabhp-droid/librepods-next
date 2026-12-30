@@ -1,7 +1,6 @@
 use gtk::gdk::Display;
 use gtk4 as gtk;
 use libadwaita as adw;
-use librepods_core::settings::MyTheme;
 use std::cell::RefCell;
 
 const APP_CSS: &str = r#"
@@ -194,13 +193,8 @@ thread_local! {
     static ACTIVE_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
 }
 
-pub fn apply_theme(theme: MyTheme) {
-    let style_manager = adw::StyleManager::default();
-    if theme.is_dark() {
-        style_manager.set_color_scheme(adw::ColorScheme::ForceDark);
-    } else {
-        style_manager.set_color_scheme(adw::ColorScheme::ForceLight);
-    }
+pub fn apply_styles() {
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
 
     let Some(display) = Display::default() else {
         return;

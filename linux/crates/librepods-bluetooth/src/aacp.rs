@@ -4,7 +4,7 @@ use bluer::{
 };
 use librepods_core::models::{AirPodsInformation, DeviceData, DeviceInformation, DeviceType};
 pub use librepods_core::protocol_types::*;
-use librepods_core::settings::get_devices_path;
+use librepods_core::settings::{get_devices_path, load_devices_map};
 use log::{debug, error, info};
 use serde_json;
 use std::collections::HashMap;
@@ -59,17 +59,14 @@ pub struct AACPManagerState {
     pub old_ear_detection_status: Vec<EarDetectionStatus>,
     pub ear_detection_status: Vec<EarDetectionStatus>,
     event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
-    mic_tx: Option<mpsc::UnboundedSender<MicrophoneFrame>>,
+    mic_tx: Option<mpsc::Sender<MicrophoneFrame>>,
     pub devices: HashMap<String, DeviceData>,
     pub airpods_mac: Option<Address>,
 }
 
 impl AACPManagerState {
     fn new() -> Self {
-        let devices: HashMap<String, DeviceData> = std::fs::read_to_string(get_devices_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let devices = load_devices_map();
         AACPManagerState {
             sender: None,
             control_command_status_list: Vec::new(),
@@ -104,7 +101,7 @@ impl AACPManager {
         }
     }
 
-    pub async fn connect(&mut self, addr: Address) {
+    pub async fn connect(&mut self, addr: Address) -> Result<()> {
         info!("AACPManager connecting to {} on PSM {:#06X}...", addr, PSM);
         let target_sa = SocketAddr::new(addr, AddressType::BrEdr, PSM);
 
@@ -117,7 +114,7 @@ impl AACPManager {
             Ok(s) => s,
             Err(e) => {
                 error!("Failed to create L2CAP socket: {}", e);
-                return;
+                return Err(e.into());
             }
         };
 
@@ -126,11 +123,14 @@ impl AACPManager {
                 Ok(Ok(s)) => Arc::new(s),
                 Ok(Err(e)) => {
                     error!("L2CAP connect failed: {}", e);
-                    return;
+                    return Err(e.into());
                 }
                 Err(_) => {
                     error!("L2CAP connect timed out");
-                    return;
+                    return Err(Error::from(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "L2CAP connect timed out",
+                    )));
                 }
             };
 
@@ -144,14 +144,17 @@ impl AACPManager {
                     if e.raw_os_error() == Some(107) {
                         // ENOTCONN
                         error!("Peer has disconnected during connection setup.");
-                        return;
+                        return Err(e.into());
                     }
                     error!("Error getting peer address: {}", e);
                 }
             }
             if start.elapsed() >= CONNECT_TIMEOUT {
                 error!("Timed out waiting for L2CAP connection to be fully established.");
-                return;
+                return Err(Error::from(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "L2CAP connection establishment timed out",
+                )));
             }
             sleep(POLL_INTERVAL).await;
         }
@@ -169,12 +172,16 @@ impl AACPManager {
         let mut tasks = self.tasks.lock().await;
         tasks.spawn(recv_thread(manager_clone, seq_packet.clone()));
         tasks.spawn(send_thread(rx, seq_packet));
+        Ok(())
     }
 
-    async fn send_packet(&self, data: &[u8]) -> Result<()> {
-        let state = self.state.lock().await;
-        if let Some(sender) = &state.sender {
-            sender.send(data.to_vec()).await.map_err(|e| {
+    async fn send_packet(&self, data: Vec<u8>) -> Result<()> {
+        let sender = {
+            let state = self.state.lock().await;
+            state.sender.clone()
+        };
+        if let Some(sender) = sender {
+            sender.send(data).await.map_err(|e| {
                 error!("Failed to send packet to channel: {}", e);
                 Error::from(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
@@ -191,8 +198,10 @@ impl AACPManager {
     }
 
     async fn send_data_packet(&self, data: &[u8]) -> Result<()> {
-        let packet = [HEADER_BYTES.as_slice(), data].concat();
-        self.send_packet(&packet).await
+        let mut packet = Vec::with_capacity(HEADER_BYTES.len() + data.len());
+        packet.extend_from_slice(&HEADER_BYTES);
+        packet.extend_from_slice(data);
+        self.send_packet(packet).await
     }
 
     pub async fn set_event_channel(&self, tx: mpsc::UnboundedSender<AACPEvent>) {
@@ -200,7 +209,7 @@ impl AACPManager {
         state.event_tx = Some(tx);
     }
 
-    pub async fn set_mic_channel(&self, tx: Option<mpsc::UnboundedSender<MicrophoneFrame>>) {
+    pub async fn set_mic_channel(&self, tx: Option<mpsc::Sender<MicrophoneFrame>>) {
         let mut state = self.state.lock().await;
         state.mic_tx = tx;
     }
@@ -257,21 +266,20 @@ impl AACPManager {
                     return;
                 }
                 let mut batteries = Vec::with_capacity(count);
-                for i in 0..count {
-                    let base_index = 3 + i * 5;
+                for chunk in payload[3..].as_chunks::<5>().0.iter().take(count) {
                     batteries.push(BatteryInfo {
-                        component: match payload[base_index] {
+                        component: match chunk[0] {
                             0x01 => BatteryComponent::Headphone,
                             0x02 => BatteryComponent::Right,
                             0x04 => BatteryComponent::Left,
                             0x08 => BatteryComponent::Case,
                             _ => {
-                                error!("Unknown battery component: {:#04x}", payload[base_index]);
+                                error!("Unknown battery component: {:#04x}", chunk[0]);
                                 continue;
                             }
                         },
-                        level: payload[base_index + 2],
-                        status: match payload[base_index + 3] {
+                        level: chunk[2],
+                        status: match chunk[3] {
                             0x00 => BatteryStatus::NotCharging,
                             0x01 => BatteryStatus::Charging,
                             0x02 => BatteryStatus::NotCharging,
@@ -461,37 +469,33 @@ impl AACPManager {
                         enc_key: "".to_string(),
                     },
                 };
-                let mut state = self.state.lock().await;
-                if let Some(mac) = state.airpods_mac {
-                    let mac_str = mac.to_string();
-                    let device_data = state.devices.entry(mac_str.clone()).or_insert(DeviceData {
-                        name: info.name.clone(),
-                        type_: DeviceType::AirPods,
-                        information: None,
-                    });
-                    if !info.name.is_empty() {
-                        device_data.name = info.name.clone();
+                let (json, event_tx) = {
+                    let mut state = self.state.lock().await;
+                    if let Some(mac) = state.airpods_mac {
+                        let mac_str = mac.to_string();
+                        let device_data =
+                            state.devices.entry(mac_str.clone()).or_insert(DeviceData {
+                                name: info.name.clone(),
+                                type_: DeviceType::AirPods,
+                                information: None,
+                            });
+                        if !info.name.is_empty() {
+                            device_data.name = info.name.clone();
+                        }
+                        device_data.information =
+                            Some(DeviceInformation::AirPods(Box::new(info.clone())));
                     }
-                    device_data.information =
-                        Some(DeviceInformation::AirPods(Box::new(info.clone())));
-                }
-                let json = match serde_json::to_string(&state.devices) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        error!("Failed to serialize devices: {}", e);
-                        return;
-                    }
+                    let json = match serde_json::to_string_pretty(&state.devices) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            error!("Failed to serialize devices: {}", e);
+                            return;
+                        }
+                    };
+                    (json, state.event_tx.clone())
                 };
-                if let Some(parent) = get_devices_path().parent()
-                    && let Err(e) = tokio::fs::create_dir_all(&parent).await
-                {
-                    error!("Failed to create directory for devices: {}", e);
-                    return;
-                }
-                if let Err(e) = tokio::fs::write(&get_devices_path(), json).await {
-                    error!("Failed to save devices: {}", e);
-                }
-                if let Some(event_tx) = state.event_tx.clone() {
+                save_devices_json_async(json).await;
+                if let Some(event_tx) = event_tx {
                     let _ = event_tx.send(AACPEvent::InformationUpdated);
                 }
                 info!("Received Information: {:?}", info);
@@ -534,59 +538,57 @@ impl AACPManager {
                 info!(
                     "Received Proximity Keys Response: {:?}",
                     keys.iter()
-                        .map(|(kt, kd)| (kt, hex::encode(kd)))
+                        .map(|(kt, kd)| (kt, kd.len()))
                         .collect::<Vec<_>>()
                 );
-                let mut state = self.state.lock().await;
-                for (key_type, key_data) in &keys {
-                    if let Some(kt) = ProximityKeyType::from_u8(*key_type)
-                        && let Some(mac) = state.airpods_mac
-                    {
-                        let mac_str = mac.to_string();
-                        let device_data =
-                            state.devices.entry(mac_str.clone()).or_insert(DeviceData {
-                                name: mac_str.clone(),
-                                type_: DeviceType::AirPods,
-                                information: None,
-                            });
-                        match kt {
-                            ProximityKeyType::Irk => match device_data.information.as_mut() {
-                                Some(DeviceInformation::AirPods(info)) => {
-                                    info.le_keys.irk = hex::encode(key_data);
+                let json = {
+                    let mut state = self.state.lock().await;
+                    for (key_type, key_data) in &keys {
+                        if let Some(kt) = ProximityKeyType::from_u8(*key_type)
+                            && let Some(mac) = state.airpods_mac
+                        {
+                            let mac_str = mac.to_string();
+                            let device_data =
+                                state.devices.entry(mac_str.clone()).or_insert(DeviceData {
+                                    name: mac_str.clone(),
+                                    type_: DeviceType::AirPods,
+                                    information: None,
+                                });
+                            match kt {
+                                ProximityKeyType::Irk => match device_data.information.as_mut() {
+                                    Some(DeviceInformation::AirPods(info)) => {
+                                        info.le_keys.irk = hex::encode(key_data);
+                                    }
+                                    _ => {
+                                        error!(
+                                            "Device information is not AirPods for adding LE IRK."
+                                        );
+                                    }
+                                },
+                                ProximityKeyType::EncKey => {
+                                    match device_data.information.as_mut() {
+                                        Some(DeviceInformation::AirPods(info)) => {
+                                            info.le_keys.enc_key = hex::encode(key_data);
+                                        }
+                                        _ => {
+                                            error!(
+                                                "Device information is not AirPods for adding LE encryption key."
+                                            );
+                                        }
+                                    }
                                 }
-                                _ => {
-                                    error!("Device information is not AirPods for adding LE IRK.");
-                                }
-                            },
-                            ProximityKeyType::EncKey => match device_data.information.as_mut() {
-                                Some(DeviceInformation::AirPods(info)) => {
-                                    info.le_keys.enc_key = hex::encode(key_data);
-                                }
-                                _ => {
-                                    error!(
-                                        "Device information is not AirPods for adding LE encryption key."
-                                    );
-                                }
-                            },
+                            }
                         }
                     }
-                }
-                let json = match serde_json::to_string(&state.devices) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        error!("Failed to serialize devices: {}", e);
-                        return;
+                    match serde_json::to_string_pretty(&state.devices) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            error!("Failed to serialize devices: {}", e);
+                            return;
+                        }
                     }
                 };
-                if let Some(parent) = get_devices_path().parent()
-                    && let Err(e) = tokio::fs::create_dir_all(&parent).await
-                {
-                    error!("Failed to create directory for devices: {}", e);
-                    return;
-                }
-                if let Err(e) = tokio::fs::write(&get_devices_path(), json).await {
-                    error!("Failed to save devices: {}", e);
-                }
+                save_devices_json_async(json).await;
             }
             opcodes::STEM_PRESS => {
                 if payload.len() < 4 {
@@ -614,11 +616,13 @@ impl AACPManager {
                     debug!("Received non-audio 0x58 packet: {}", hex::encode(packet));
                     return;
                 }
-                // Deliver synchronously on the reader task so AAC-ELD frames stay in arrival order.
+                // Deliver synchronously on the reader task without blocking; drop frames if the decoder lags.
                 let state = self.state.lock().await;
                 if let Some(ref tx) = state.mic_tx {
                     for frame in frames {
-                        let _ = tx.send(frame);
+                        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame) {
+                            debug!("Dropping AAC-ELD mic frame because decoder queue is full");
+                        }
                     }
                 }
             }
@@ -649,7 +653,14 @@ impl AACPManager {
                     return;
                 }
                 let count = payload[2] as usize;
-                if payload.len() < 3 + count * 8 {
+                let required = match count.checked_mul(8).and_then(|n| n.checked_add(5)) {
+                    Some(n) => n,
+                    None => {
+                        error!("Connected Devices count overflow: {}", count);
+                        return;
+                    }
+                };
+                if payload.len() < required {
                     error!(
                         "Connected Devices packet length mismatch: {}",
                         hex::encode(payload)
@@ -657,23 +668,15 @@ impl AACPManager {
                     return;
                 }
                 let mut devices = Vec::with_capacity(count);
-                for i in 0..count {
-                    let base = 5 + i * 8;
+                for chunk in payload[5..].as_chunks::<8>().0.iter().take(count) {
                     let mac = format!(
                         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                        payload[base],
-                        payload[base + 1],
-                        payload[base + 2],
-                        payload[base + 3],
-                        payload[base + 4],
-                        payload[base + 5]
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5]
                     );
-                    let info1 = payload[base + 6];
-                    let info2 = payload[base + 7];
                     devices.push(ConnectedDevice {
                         mac,
-                        info1,
-                        info2,
+                        info1: chunk[6],
+                        info2: chunk[7],
                         r#type: None,
                     });
                 }
@@ -689,6 +692,13 @@ impl AACPManager {
                 info!("Received Connected Devices: {:?}", state.connected_devices);
             }
             opcodes::SMART_ROUTING_RESP => {
+                if payload.len() < 2 {
+                    error!(
+                        "Smart Routing Response packet too short: {}",
+                        hex::encode(payload)
+                    );
+                    return;
+                }
                 let packet_string = String::from_utf8_lossy(&payload[2..]);
                 info!("Received Smart Routing Response: {}", packet_string);
                 if packet_string.contains("SetOwnershipToFalse") {
@@ -706,9 +716,7 @@ impl AACPManager {
     }
 
     pub async fn send_notification_request(&self) -> Result<()> {
-        let opcode = [opcodes::REQUEST_NOTIFICATIONS, 0x00];
-        let data = [0xFF, 0xFF, 0xFF, 0xFF];
-        let packet = [opcode.as_slice(), data.as_slice()].concat();
+        let packet = [opcodes::REQUEST_NOTIFICATIONS, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
         self.send_data_packet(&packet).await
     }
 
@@ -748,31 +756,32 @@ impl AACPManager {
     }
 
     pub async fn send_set_feature_flags_packet(&self) -> Result<()> {
-        let opcode = [opcodes::SET_FEATURE_FLAGS, 0x00];
-        // let data = [0xD7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let data = [0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]; // adaptive volume is actually useful, seeing if it works
-        let packet = [opcode.as_slice(), data.as_slice()].concat();
+        let packet = [
+            opcodes::SET_FEATURE_FLAGS,
+            0x00,
+            0xFF,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
         self.send_data_packet(&packet).await
     }
 
     pub async fn send_handshake(&self) -> Result<()> {
-        let packet = [
+        let packet = vec![
             0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
         ];
-        self.send_packet(&packet).await
+        self.send_packet(packet).await
     }
 
-    pub async fn send_proximity_keys_request(
-        &self,
-        key_types: Vec<ProximityKeyType>,
-    ) -> Result<()> {
-        let opcode = [opcodes::PROXIMITY_KEYS_REQ, 0x00];
-        let data = vec![
-            key_types.iter().fold(0u8, |acc, kt| acc | (*kt as u8)),
-            0x00,
-        ];
-        let packet = [opcode.as_slice(), data.as_slice()].concat();
+    pub async fn send_proximity_keys_request(&self, key_types: &[ProximityKeyType]) -> Result<()> {
+        let mask = key_types.iter().fold(0u8, |acc, kt| acc | (*kt as u8));
+        let packet = [opcodes::PROXIMITY_KEYS_REQ, 0x00, mask, 0x00];
         self.send_data_packet(&packet).await
     }
 
@@ -799,12 +808,15 @@ impl AACPManager {
         identifier: ControlCommandIdentifiers,
         value: &[u8],
     ) -> Result<()> {
-        let opcode = [opcodes::CONTROL_COMMAND, 0x00];
-        let mut data = vec![identifier as u8];
-        for i in 0..4 {
-            data.push(value.get(i).copied().unwrap_or(0));
-        }
-        let packet = [opcode.as_slice(), data.as_slice()].concat();
+        let packet = [
+            opcodes::CONTROL_COMMAND,
+            0x00,
+            identifier as u8,
+            value.first().copied().unwrap_or(0),
+            value.get(1).copied().unwrap_or(0),
+            value.get(2).copied().unwrap_or(0),
+            value.get(3).copied().unwrap_or(0),
+        ];
         self.send_data_packet(&packet).await
     }
 
@@ -1016,6 +1028,19 @@ impl Default for AACPManager {
     }
 }
 
+async fn save_devices_json_async(json: String) {
+    let path = get_devices_path();
+    if let Some(parent) = path.parent()
+        && let Err(e) = tokio::fs::create_dir_all(parent).await
+    {
+        error!("Failed to create directory for devices: {}", e);
+        return;
+    }
+    if let Err(e) = tokio::fs::write(&path, json).await {
+        error!("Failed to save devices: {}", e);
+    }
+}
+
 fn parse_mac_reversed(mac: &str) -> Result<[u8; 6]> {
     let parts: Vec<&str> = mac.split(':').collect();
     if parts.len() != 6 {
@@ -1111,7 +1136,9 @@ mod tests {
             .receive_packet(&[0x01, 0x02, 0x03, 0x04, 0x04])
             .await;
         manager.receive_packet(&HEADER_BYTES).await;
-        // Truncated EAR_DETECTION, BATTERY_INFO, CONTROL_COMMAND, STEM_PRESS, INFORMATION
+        // Truncated EAR_DETECTION, BATTERY_INFO, CONTROL_COMMAND, STEM_PRESS, INFORMATION,
+        // CONNECTED_DEVICES (count=1 with 11-byte payload previously panicked at base+6),
+        // and SMART_ROUTING_RESP (1-byte payload previously panicked at payload[2..]).
         manager
             .receive_packet(&packet(opcodes::EAR_DETECTION, &[0x00, 0x00]))
             .await;
@@ -1129,6 +1156,15 @@ mod tests {
                 opcodes::INFORMATION,
                 &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             ))
+            .await;
+        manager
+            .receive_packet(&packet(
+                opcodes::CONNECTED_DEVICES,
+                &[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0],
+            ))
+            .await;
+        manager
+            .receive_packet(&packet(opcodes::SMART_ROUTING_RESP, &[]))
             .await;
 
         assert!(rx.try_recv().is_err());

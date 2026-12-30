@@ -39,11 +39,11 @@ impl DeviceManagers {
         self.att = Some(Arc::new(manager));
     }
 
-    pub fn get_aacp(&self) -> Option<Arc<AACPManager>> {
+    pub fn aacp(&self) -> Option<Arc<AACPManager>> {
         self.aacp.clone()
     }
 
-    pub fn get_att(&self) -> Option<Arc<ATTManager>> {
+    pub fn att(&self) -> Option<Arc<ATTManager>> {
         self.att.clone()
     }
 }

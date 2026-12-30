@@ -21,15 +21,6 @@ let
   settingsType = lib.types.submodule {
     freeformType = jsonFormat.type;
     options = {
-      theme = lib.mkOption {
-        type = lib.types.enum [
-          "Dark"
-          "Light"
-        ];
-        default = "Dark";
-        description = "UI color scheme (`Dark` or `Light`) using default GTK4/libadwaita styling.";
-      };
-
       tray_text_mode = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -75,7 +66,6 @@ in
       '';
       example = lib.literalExpression ''
         {
-          theme = "Dark";
           tray_text_mode = true;
           stem_control = true;
         }

@@ -46,23 +46,11 @@ pub fn get_app_settings_path() -> PathBuf {
     new_path
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    #[serde(deserialize_with = "deserialize_theme")]
-    pub theme: MyTheme,
     pub tray_text_mode: bool,
     pub stem_control: bool,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            theme: MyTheme::Dark,
-            tray_text_mode: false,
-            stem_control: false,
-        }
-    }
 }
 
 impl AppSettings {
@@ -146,45 +134,6 @@ pub fn save_devices_map(devices: &HashMap<String, DeviceData>) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MyTheme {
-    Dark,
-    Light,
-}
-
-impl MyTheme {
-    pub const ALL: &'static [MyTheme] = &[Self::Dark, Self::Light];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-        }
-    }
-
-    pub const fn is_dark(self) -> bool {
-        matches!(self, Self::Dark)
-    }
-}
-
-fn deserialize_theme<'de, D>(deserializer: D) -> Result<MyTheme, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = String::deserialize(deserializer).unwrap_or_default();
-    Ok(if raw.eq_ignore_ascii_case("light") {
-        MyTheme::Light
-    } else {
-        MyTheme::Dark
-    })
-}
-
-impl std::fmt::Display for MyTheme {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,7 +144,6 @@ mod tests {
         let path = dir.join("app_settings.json");
 
         let original = AppSettings {
-            theme: MyTheme::Light,
             tray_text_mode: true,
             stem_control: true,
         };
@@ -215,7 +163,6 @@ mod tests {
         std::fs::write(&path, r#"{"tray_text_mode": true}"#).unwrap();
 
         let loaded = AppSettings::load_from(&path);
-        assert_eq!(loaded.theme, MyTheme::Dark);
         assert!(loaded.tray_text_mode);
         assert!(!loaded.stem_control);
 
@@ -223,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn app_settings_migrates_removed_themes_to_dark() {
+    fn app_settings_ignores_legacy_theme_field() {
         let dir =
             std::env::temp_dir().join(format!("librepods_legacy_theme_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -235,7 +182,6 @@ mod tests {
         .unwrap();
 
         let loaded = AppSettings::load_from(&path);
-        assert_eq!(loaded.theme, MyTheme::Dark);
         assert!(loaded.tray_text_mode);
         assert!(loaded.stem_control);
 

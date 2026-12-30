@@ -69,72 +69,71 @@ impl NothingDevice {
             .await?;
 
         // let ui_tx_clone = ui_tx.clone();
-        let information_l = information.clone();
+        let mut information_l = information.clone();
         tokio::spawn(async move {
             while let Some(data) = rx.recv().await {
                 if data.starts_with(&[0x55, 0x20, 0x01, 0x42, 0x40]) {
-                    let firmware_version = String::from_utf8_lossy(&data[8..]).to_string();
+                    let Some(fw_bytes) = data.get(8..) else {
+                        debug!(
+                            "Truncated firmware version packet from Nothing device {}: {:?}",
+                            mac_address, data
+                        );
+                        continue;
+                    };
+                    let firmware_version = String::from_utf8_lossy(fw_bytes).to_string();
                     info!(
                         "Received firmware version from Nothing device {}: {}",
                         mac_address, firmware_version
                     );
-                    let new_information = NothingInformation {
-                        serial_number: information_l.serial_number.clone(),
-                        firmware_version: firmware_version.clone(),
-                    };
-                    let mut new_devices = devices.clone();
+                    information_l.firmware_version = firmware_version;
+                    let mut new_devices = load_devices_map();
+                    let existing = new_devices.get(&device_key);
                     new_devices.insert(
                         device_key.clone(),
                         DeviceData {
-                            name: devices
-                                .get(&device_key)
+                            name: existing
                                 .map(|d| d.name.clone())
-                                .unwrap_or("Nothing Device".to_string()),
-                            type_: devices
-                                .get(&device_key)
+                                .unwrap_or_else(|| "Nothing Device".to_string()),
+                            type_: existing
                                 .map(|d| d.type_.clone())
                                 .unwrap_or(DeviceType::Nothing),
-                            information: Some(DeviceInformation::Nothing(new_information)),
+                            information: Some(DeviceInformation::Nothing(information_l.clone())),
                         },
                     );
                     save_devices_map(&new_devices);
                 } else if data.starts_with(&[0x55, 0x20, 0x01, 0x06, 0x40]) {
-                    let serial_number_start_position = data
-                        .iter()
-                        .position(|&b| b == "S".as_bytes()[0])
-                        .unwrap_or(8);
+                    let serial_number_start_position =
+                        data.iter().position(|&b| b == b'S').unwrap_or(8);
                     let serial_number_end = data
                         .iter()
                         .skip(serial_number_start_position)
                         .position(|&b| b == 0x0A)
                         .map(|pos| pos + serial_number_start_position)
                         .unwrap_or(data.len());
-                    if data.get(serial_number_start_position + 1) == Some(&"H".as_bytes()[0]) {
-                        let serial_number = String::from_utf8_lossy(
-                            &data[serial_number_start_position..serial_number_end],
-                        )
-                        .to_string();
+                    if data.get(serial_number_start_position + 1) == Some(&b'H')
+                        && let Some(serial_bytes) =
+                            data.get(serial_number_start_position..serial_number_end)
+                    {
+                        let serial_number = String::from_utf8_lossy(serial_bytes).to_string();
                         info!(
                             "Received serial number from Nothing device {}: {}",
                             mac_address, serial_number
                         );
-                        let new_information = NothingInformation {
-                            serial_number: serial_number.clone(),
-                            firmware_version: information_l.firmware_version.clone(),
-                        };
-                        let mut new_devices = devices.clone();
+                        information_l.serial_number = serial_number;
+                        let mut new_devices = load_devices_map();
+                        let existing = new_devices.get(&device_key);
                         new_devices.insert(
                             device_key.clone(),
                             DeviceData {
-                                name: devices
-                                    .get(&device_key)
+                                name: existing
                                     .map(|d| d.name.clone())
-                                    .unwrap_or("Nothing Device".to_string()),
-                                type_: devices
-                                    .get(&device_key)
+                                    .unwrap_or_else(|| "Nothing Device".to_string()),
+                                type_: existing
                                     .map(|d| d.type_.clone())
                                     .unwrap_or(DeviceType::Nothing),
-                                information: Some(DeviceInformation::Nothing(new_information)),
+                                information: Some(DeviceInformation::Nothing(
+                                    information_l.clone(),
+                                )),
                             },
                         );
                         save_devices_map(&new_devices);
