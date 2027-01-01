@@ -40,7 +40,6 @@ pub async fn start_le_monitor(
 ) -> bluer::Result<()> {
     let session = Session::new().await?;
     let adapter = session.default_adapter().await?;
-    adapter.set_powered(true).await?;
 
     let all_devices = load_devices_map();
 

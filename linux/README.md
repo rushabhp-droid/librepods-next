@@ -273,7 +273,7 @@ imports = [ inputs.librepods.homeManagerModules.default ];
 programs.librepods = {
   enable = true;
   autostart = true;        # creates ~/.config/autostart/me.rushabhp.librepods.desktop (--start-minimized)
-  # systemd.enable = true; # alternative to autostart (mutually exclusive)
+  # systemd.enable = true; # alternative to autostart (mutually exclusive, also passes --start-minimized)
   # extraArgs = [ "--debug" ];
 
   # Optional: omit (leave null) to keep ~/.config/librepods/app_settings.toml writable from the GUI

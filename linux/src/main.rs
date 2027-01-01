@@ -10,6 +10,7 @@ use devices::airpods::AirPodsDevice;
 use ksni::TrayMethods;
 use librepods_bluetooth::discovery::{
     AIRPODS_SERVICE_UUID_STR, find_connected_airpods, find_other_managed_devices,
+    wait_for_ready_adapter,
 };
 use librepods_bluetooth::le::start_le_monitor;
 use librepods_bluetooth::managers::DeviceManagers;
@@ -117,6 +118,8 @@ fn main() {
                 Some(tray_tx),
             )) {
                 log::error!("Backend error: {}", e);
+                // Keep the Tokio runtime alive so the tray and UI handle remain functional.
+                rt.block_on(std::future::pending::<()>());
             }
         });
 
@@ -208,9 +211,7 @@ async fn async_main(
         let _ = tx.send(tray_handle.clone());
     }
 
-    let session = bluer::Session::new().await?;
-    let adapter = session.default_adapter().await?;
-    adapter.set_powered(true).await?;
+    let (_session, adapter) = wait_for_ready_adapter().await?;
 
     // Bridge LE battery updates from librepods-bluetooth into the tray without coupling crates
     let le_batt_tx = if let Some(tray_for_le) = tray_handle.clone() {
@@ -247,7 +248,9 @@ async fn async_main(
         Ok(device) => {
             let name = device
                 .name()
-                .await?
+                .await
+                .ok()
+                .flatten()
                 .unwrap_or_else(|| "Unknown".to_string());
             info!("Found connected AirPods: {}, initializing.", name);
             let addr_str = device.address().to_string();

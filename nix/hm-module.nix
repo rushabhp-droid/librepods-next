@@ -8,15 +8,9 @@
 let
   cfg = config.programs.librepods;
   tomlFormat = pkgs.formats.toml { };
-  execCmd = lib.concatStringsSep " " (
-    [ (lib.getExe cfg.package) ] ++ map lib.escapeShellArg cfg.extraArgs
-  );
-  autostartExecCmd = lib.concatStringsSep " " (
-    [
-      (lib.getExe cfg.package)
-      "--start-minimized"
-    ]
-    ++ map lib.escapeShellArg cfg.extraArgs
+  minimizedArgs = lib.optional (!(lib.elem "--start-minimized" cfg.extraArgs)) "--start-minimized";
+  minimizedExecCmd = lib.concatStringsSep " " (
+    [ (lib.getExe cfg.package) ] ++ minimizedArgs ++ map lib.escapeShellArg cfg.extraArgs
   );
   settingsType = lib.types.submodule {
     freeformType = tomlFormat.type;
@@ -106,7 +100,7 @@ in
     systemd.enable = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Enable a systemd user service to run LibrePods.";
+      description = "Enable a systemd user service to run LibrePods minimized to the system tray.";
     };
   };
 
@@ -127,7 +121,7 @@ in
         Type=Application
         Name=LibrePods
         Comment=Control your AirPods on Linux
-        Exec=${autostartExecCmd}
+        Exec=${minimizedExecCmd}
         Icon=me.rushabhp.librepods
         Terminal=false
         Categories=Utility;
@@ -142,7 +136,7 @@ in
         PartOf = [ "graphical-session.target" ];
       };
       Service = {
-        ExecStart = execCmd;
+        ExecStart = minimizedExecCmd;
         Restart = "on-failure";
         RestartSec = 5;
       };
