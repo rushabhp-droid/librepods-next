@@ -13,7 +13,44 @@ use log::{debug, info};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
+
+const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct ConnectGuard {
+    in_flight: HashSet<Address>,
+    last_failed: HashMap<Address, Instant>,
+}
+
+impl ConnectGuard {
+    fn can_attempt(&self, addr: Address, now: Instant, cooldown: Duration) -> bool {
+        if self.in_flight.contains(&addr) {
+            return false;
+        }
+        self.last_failed
+            .get(&addr)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= cooldown)
+    }
+
+    fn try_begin(&mut self, addr: Address, now: Instant, cooldown: Duration) -> bool {
+        if !self.can_attempt(addr, now, cooldown) {
+            return false;
+        }
+        self.in_flight.insert(addr)
+    }
+
+    fn finish(&mut self, addr: Address, succeeded: bool, now: Instant) {
+        self.in_flight.remove(&addr);
+        if succeeded {
+            self.last_failed.remove(&addr);
+        } else {
+            self.last_failed.insert(addr, now);
+        }
+    }
+}
 
 fn decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [u8; 16] {
     let mut block = Array::from(*data);
@@ -37,16 +74,11 @@ fn verify_rpa(addr: &str, irk: &[u8; 16]) -> bool {
 
 pub async fn start_le_monitor(
     battery_tx: Option<tokio::sync::mpsc::UnboundedSender<LeBatteryUpdate>>,
+    mut pause_rx: watch::Receiver<bool>,
 ) -> bluer::Result<()> {
     let session = Session::new().await?;
     let adapter = session.default_adapter().await?;
-
-    let all_devices = load_devices_map();
-
-    let mut verified_macs: HashMap<Address, String> = HashMap::new();
-    let mut failed_macs: HashSet<Address> = HashSet::new();
-    let mut watched_macs: HashSet<Address> = HashSet::new();
-    let connecting_macs = Arc::new(Mutex::new(HashSet::<Address>::new()));
+    let mm = adapter.monitor().await?;
 
     let pattern = Pattern {
         data_type: 0xFF, // Manufacturer specific data
@@ -54,181 +86,254 @@ pub async fn start_le_monitor(
         content: vec![0x4C, 0x00], // Apple manufacturer ID (76) in LE
     };
 
-    let mm = adapter.monitor().await?;
-    let mut monitor_handle = mm
-        .register(Monitor {
-            monitor_type: bluer::monitor::Type::OrPatterns,
-            rssi_low_threshold: None,
-            rssi_high_threshold: None,
-            rssi_low_timeout: None,
-            rssi_high_timeout: None,
-            rssi_sampling_period: None,
-            patterns: Some(vec![pattern]),
-            ..Default::default()
-        })
-        .await?;
+    let connect_guard = Arc::new(Mutex::new(ConnectGuard::default()));
 
-    debug!("Started LE monitor");
+    loop {
+        if *pause_rx.borrow_and_update() {
+            debug!("LE monitor paused while AirPods are connected");
+            while *pause_rx.borrow_and_update() {
+                if pause_rx.changed().await.is_err() {
+                    return Ok(());
+                }
+            }
+            debug!("Resuming LE monitor after AirPods disconnected");
+        }
 
-    while let Some(mevt) = monitor_handle.next().await {
-        if let MonitorEvent::DeviceFound(devid) = mevt {
-            let adapter_monitor_clone = adapter.clone();
-            let dev = adapter_monitor_clone.device(devid.device)?;
-            let addr = dev.address();
-            let addr_str = addr.to_string();
+        let all_devices = load_devices_map();
+        let mut verified_macs: HashMap<Address, String> = HashMap::new();
+        let mut failed_macs: HashSet<Address> = HashSet::new();
+        let mut watched_macs: HashSet<Address> = HashSet::new();
+        let mut watcher_tasks: JoinSet<()> = JoinSet::new();
 
-            let matched_airpods_mac: Option<String>;
-            let mut matched_enc_key: Option<[u8; 16]> = None;
+        let mut monitor_handle = mm
+            .register(Monitor {
+                monitor_type: bluer::monitor::Type::OrPatterns,
+                rssi_low_threshold: None,
+                rssi_high_threshold: None,
+                rssi_low_timeout: None,
+                rssi_high_timeout: None,
+                rssi_sampling_period: None,
+                patterns: Some(vec![pattern.clone()]),
+                ..Default::default()
+            })
+            .await?;
 
-            if let Some(airpods_mac) = verified_macs.get(&addr) {
-                matched_airpods_mac = Some(airpods_mac.clone());
-            } else if failed_macs.contains(&addr) {
-                continue;
-            } else {
-                debug!("Checking RPA for device: {}", addr_str);
-                let mut found_mac = None;
-                for (airpods_mac, device_data) in &all_devices {
-                    if device_data.type_ == DeviceType::AirPods
-                        && let Some(DeviceInformation::AirPods(info)) = &device_data.information
-                        && let Ok(irk_bytes) = hex::decode(&info.le_keys.irk)
-                        && let Ok(irk) = <[u8; 16]>::try_from(irk_bytes.as_slice())
-                    {
-                        debug!(
-                            "Verifying RPA {} for airpods MAC {} (IRK len={})",
-                            addr_str,
-                            airpods_mac,
-                            irk.len()
-                        );
-                        if verify_rpa(&addr_str, &irk) {
-                            info!(
-                                "Matched our device ({}) with the irk for {}",
-                                addr, airpods_mac
-                            );
-                            verified_macs.insert(addr, airpods_mac.clone());
-                            found_mac = Some(airpods_mac.clone());
-                            break;
+        debug!("Started LE monitor");
+
+        let paused = loop {
+            let mevt = tokio::select! {
+                res = pause_rx.changed() => {
+                    match res {
+                        Ok(()) if *pause_rx.borrow_and_update() => break true,
+                        Ok(()) => continue,
+                        Err(_) => {
+                            watcher_tasks.abort_all();
+                            return Ok(());
                         }
                     }
                 }
+                evt = monitor_handle.next() => match evt {
+                    Some(e) => e,
+                    None => break false,
+                },
+            };
 
-                if let Some(mac) = found_mac {
-                    matched_airpods_mac = Some(mac);
-                } else {
-                    failed_macs.insert(addr);
-                    debug!("Device {} did not match any of our irks", addr);
+            if let MonitorEvent::DeviceFound(devid) = mevt {
+                let adapter_monitor_clone = adapter.clone();
+                let dev = adapter_monitor_clone.device(devid.device)?;
+                let addr = dev.address();
+                let addr_str = addr.to_string();
+
+                let matched_airpods_mac: Option<String>;
+                let mut matched_enc_key: Option<[u8; 16]> = None;
+
+                if let Some(airpods_mac) = verified_macs.get(&addr) {
+                    matched_airpods_mac = Some(airpods_mac.clone());
+                } else if failed_macs.contains(&addr) {
                     continue;
+                } else {
+                    debug!("Checking RPA for device: {}", addr_str);
+                    let mut found_mac = None;
+                    for (airpods_mac, device_data) in &all_devices {
+                        if device_data.type_ == DeviceType::AirPods
+                            && let Some(DeviceInformation::AirPods(info)) = &device_data.information
+                            && let Ok(irk_bytes) = hex::decode(&info.le_keys.irk)
+                            && let Ok(irk) = <[u8; 16]>::try_from(irk_bytes.as_slice())
+                        {
+                            debug!(
+                                "Verifying RPA {} for airpods MAC {} (IRK len={})",
+                                addr_str,
+                                airpods_mac,
+                                irk.len()
+                            );
+                            if verify_rpa(&addr_str, &irk) {
+                                info!(
+                                    "Matched our device ({}) with the irk for {}",
+                                    addr, airpods_mac
+                                );
+                                verified_macs.insert(addr, airpods_mac.clone());
+                                found_mac = Some(airpods_mac.clone());
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(mac) = found_mac {
+                        matched_airpods_mac = Some(mac);
+                    } else {
+                        failed_macs.insert(addr);
+                        debug!("Device {} did not match any of our irks", addr);
+                        continue;
+                    }
                 }
-            }
 
-            if let Some(ref mac) = matched_airpods_mac
-                && let Some(device_data) = all_devices.get(mac)
-                && let Some(DeviceInformation::AirPods(info)) = &device_data.information
-                && let Ok(enc_key_bytes) = hex::decode(&info.le_keys.enc_key)
-                && let Ok(enc_key) = <[u8; 16]>::try_from(enc_key_bytes.as_slice())
-            {
-                matched_enc_key = Some(enc_key);
-            }
+                if let Some(ref mac) = matched_airpods_mac
+                    && let Some(device_data) = all_devices.get(mac)
+                    && let Some(DeviceInformation::AirPods(info)) = &device_data.information
+                    && let Ok(enc_key_bytes) = hex::decode(&info.le_keys.enc_key)
+                    && let Ok(enc_key) = <[u8; 16]>::try_from(enc_key_bytes.as_slice())
+                {
+                    matched_enc_key = Some(enc_key);
+                }
 
-            if let Some(airpods_mac) = matched_airpods_mac
-                && watched_macs.insert(addr)
-            {
-                let mut events = dev.events().await?;
-                let battery_tx_clone = battery_tx.clone();
-                let connecting_macs_clone = Arc::clone(&connecting_macs);
-                let cipher = matched_enc_key.map(|key| Aes128::new(&Array::from(key)));
-                tokio::spawn(async move {
-                    while let Some(ev) = events.next().await {
-                        match ev {
-                            bluer::DeviceEvent::PropertyChanged(prop) => {
-                                if let bluer::DeviceProperty::ManufacturerData(data) = prop
-                                    && let Some(cipher) = &cipher
-                                    && let Some(apple_data) = data.get(&76)
-                                    && apple_data.len() > 20
-                                {
-                                    let Ok(last_16) =
-                                        <[u8; 16]>::try_from(&apple_data[apple_data.len() - 16..])
-                                    else {
-                                        continue;
-                                    };
-                                    let decrypted = decrypt_with_cipher(cipher, &last_16);
-                                    let connection_state = apple_data[10] as usize;
-                                    debug!(
-                                        "Decrypted LE payload for {} ({} bytes, connection_state={})",
-                                        airpods_mac,
-                                        decrypted.len(),
-                                        connection_state
-                                    );
-                                    if connection_state == 0x00 {
-                                        let preferences = load_preferences_map();
-                                        let auto_connect = preferences
-                                            .get(&airpods_mac)
-                                            .and_then(|prefs| prefs.get("autoConnect"))
-                                            .copied()
-                                            .unwrap_or(true);
+                if let Some(airpods_mac) = matched_airpods_mac
+                    && watched_macs.insert(addr)
+                {
+                    let mut events = dev.events().await?;
+                    let battery_tx_clone = battery_tx.clone();
+                    let connect_guard_clone = Arc::clone(&connect_guard);
+                    let adapter_for_conn = adapter.clone();
+                    let cipher = matched_enc_key.map(|key| Aes128::new(&Array::from(key)));
+                    watcher_tasks.spawn(async move {
+                        while let Some(ev) = events.next().await {
+                            match ev {
+                                bluer::DeviceEvent::PropertyChanged(prop) => {
+                                    if let bluer::DeviceProperty::ManufacturerData(data) = prop
+                                        && let Some(cipher) = &cipher
+                                        && let Some(apple_data) = data.get(&76)
+                                        && apple_data.len() > 20
+                                    {
+                                        let Ok(last_16) = <[u8; 16]>::try_from(
+                                            &apple_data[apple_data.len() - 16..],
+                                        ) else {
+                                            continue;
+                                        };
+                                        let decrypted = decrypt_with_cipher(cipher, &last_16);
+                                        let connection_state = apple_data[10] as usize;
                                         debug!(
-                                            "Auto-connect preference for {}: {}",
-                                            airpods_mac, auto_connect
+                                            "Decrypted LE payload for {} ({} bytes, connection_state={})",
+                                            airpods_mac,
+                                            decrypted.len(),
+                                            connection_state
                                         );
-                                        if auto_connect {
-                                            let Ok(real_address) = Address::from_str(&addr_str)
+                                        if connection_state == 0x00 {
+                                            let Ok(real_address) = Address::from_str(&airpods_mac)
                                             else {
                                                 debug!(
-                                                    "Invalid Bluetooth address for {}: {}",
-                                                    airpods_mac, addr_str
+                                                    "Invalid Bluetooth address for AirPods: {}",
+                                                    airpods_mac
                                                 );
                                                 continue;
                                             };
-                                            let should_connect = {
-                                                let mut cm = connecting_macs_clone.lock().await;
-                                                cm.insert(real_address)
-                                            };
-                                            if !should_connect {
-                                                info!(
-                                                    "Already connecting to {}, skipping duplicate attempt.",
+                                            let already_connected =
+                                                match adapter_for_conn.device(real_address) {
+                                                    Ok(d) => d.is_connected().await.unwrap_or(false),
+                                                    Err(_) => false,
+                                                };
+                                            if already_connected {
+                                                debug!(
+                                                    "AirPods {} already connected, skipping reconnect",
                                                     airpods_mac
                                                 );
                                                 continue;
                                             }
-                                            info!(
-                                                "AirPods are disconnected, attempting to connect to {}",
-                                                airpods_mac
-                                            );
-                                            // call bluetoothctl connect <mac> for now, I don't know why bluer connect isn't working
-                                            let output =
-                                                tokio::process::Command::new("bluetoothctl")
-                                                    .arg("connect")
-                                                    .arg(&airpods_mac)
-                                                    .output()
-                                                    .await;
-                                            connecting_macs_clone
+                                            let can_attempt = connect_guard_clone
                                                 .lock()
                                                 .await
-                                                .remove(&real_address);
-                                            match output {
-                                                Ok(output) => {
-                                                    if output.status.success() {
+                                                .can_attempt(
+                                                    real_address,
+                                                    Instant::now(),
+                                                    CONNECT_RETRY_COOLDOWN,
+                                                );
+                                            if !can_attempt {
+                                                debug!(
+                                                    "Skipping connect attempt for {} (in flight or cooling down)",
+                                                    airpods_mac
+                                                );
+                                                continue;
+                                            }
+                                            let preferences = load_preferences_map();
+                                            let auto_connect = preferences
+                                                .get(&airpods_mac)
+                                                .and_then(|prefs| prefs.get("autoConnect"))
+                                                .copied()
+                                                .unwrap_or(true);
+                                            debug!(
+                                                "Auto-connect preference for {}: {}",
+                                                airpods_mac, auto_connect
+                                            );
+                                            if auto_connect {
+                                                let should_connect = connect_guard_clone
+                                                    .lock()
+                                                    .await
+                                                    .try_begin(
+                                                        real_address,
+                                                        Instant::now(),
+                                                        CONNECT_RETRY_COOLDOWN,
+                                                    );
+                                                if !should_connect {
+                                                    debug!(
+                                                        "Already connecting to {} or cooling down, skipping duplicate attempt.",
+                                                        airpods_mac
+                                                    );
+                                                    continue;
+                                                }
+                                                info!(
+                                                    "AirPods are disconnected, attempting to connect to {}",
+                                                    airpods_mac
+                                                );
+                                                // call bluetoothctl connect <mac> for now, I don't know why bluer connect isn't working
+                                                let output =
+                                                    tokio::process::Command::new("bluetoothctl")
+                                                        .arg("connect")
+                                                        .arg(&airpods_mac)
+                                                        .output()
+                                                        .await;
+                                                let succeeded = matches!(
+                                                    &output,
+                                                    Ok(out) if out.status.success()
+                                                );
+                                                connect_guard_clone.lock().await.finish(
+                                                    real_address,
+                                                    succeeded,
+                                                    Instant::now(),
+                                                );
+                                                match output {
+                                                    Ok(output) => {
+                                                        if output.status.success() {
+                                                            info!(
+                                                                "Successfully connected to AirPods {}",
+                                                                airpods_mac
+                                                            );
+                                                        } else {
+                                                            let stderr = String::from_utf8_lossy(
+                                                                &output.stderr,
+                                                            );
+                                                            info!(
+                                                                "Failed to connect to AirPods {}: {}",
+                                                                airpods_mac, stderr
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e) => {
                                                         info!(
-                                                            "Successfully connected to AirPods {}",
-                                                            airpods_mac
-                                                        );
-                                                    } else {
-                                                        let stderr =
-                                                            String::from_utf8_lossy(&output.stderr);
-                                                        info!(
-                                                            "Failed to connect to AirPods {}: {}",
-                                                            airpods_mac, stderr
+                                                            "Failed to execute bluetoothctl to connect to AirPods {}: {}",
+                                                            airpods_mac, e
                                                         );
                                                     }
                                                 }
-                                                Err(e) => {
-                                                    info!(
-                                                        "Failed to execute bluetoothctl to connect to AirPods {}: {}",
-                                                        airpods_mac, e
-                                                    );
-                                                }
                                             }
                                         }
-                                    }
 
                                     let status = apple_data[5] as usize;
                                     let primary_left = (status >> 5) & 0x01 == 1;
@@ -327,9 +432,45 @@ pub async fn start_le_monitor(
                         }
                     }
                 });
+                }
             }
-        }
-    }
+        };
 
-    Ok(())
+        watcher_tasks.abort_all();
+        drop(monitor_handle);
+        if !paused {
+            return Ok(());
+        }
+        debug!("Paused LE advertisement monitor while AirPods are connected");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_guard_deduplicates_in_flight_and_applies_cooldown() {
+        let addr = Address([0x30, 0x82, 0x16, 0x15, 0x66, 0x1F]);
+        let cooldown = Duration::from_secs(15);
+        let t0 = Instant::now();
+        let mut guard = ConnectGuard::default();
+
+        assert!(guard.can_attempt(addr, t0, cooldown));
+        assert!(guard.try_begin(addr, t0, cooldown));
+        // In-flight attempt blocks duplicate attempts.
+        assert!(!guard.can_attempt(addr, t0, cooldown));
+        assert!(!guard.try_begin(addr, t0, cooldown));
+
+        // Failure starts cooldown window.
+        guard.finish(addr, false, t0);
+        assert!(!guard.can_attempt(addr, t0 + Duration::from_secs(5), cooldown));
+        assert!(!guard.try_begin(addr, t0 + Duration::from_secs(14), cooldown));
+        assert!(guard.can_attempt(addr, t0 + cooldown, cooldown));
+
+        // Success clears cooldown immediately.
+        assert!(guard.try_begin(addr, t0 + cooldown, cooldown));
+        guard.finish(addr, true, t0 + cooldown);
+        assert!(guard.can_attempt(addr, t0 + cooldown, cooldown));
+    }
 }

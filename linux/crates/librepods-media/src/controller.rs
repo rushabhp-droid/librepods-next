@@ -18,6 +18,7 @@ const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 struct PwProfile {
     index: u32,
     name: String,
+    priority: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +26,7 @@ struct PwDeviceInfo {
     id: u32,
     mac: Option<String>,
     device_name: Option<String>,
+    active_profile: Option<String>,
     profiles: Vec<PwProfile>,
 }
 
@@ -329,6 +331,17 @@ impl MediaController {
             error!("Device index not available for activating profile.");
             return;
         };
+
+        if let Some(active) = card.active_profile.as_deref()
+            && active.starts_with("a2dp-sink")
+            && card.profiles.iter().any(|p| p.name == active)
+        {
+            debug!("A2DP profile already active ({active}); skipping wpctl set-profile");
+            if active != cached_profile {
+                self.state.lock().await.cached_a2dp_profile = active.to_string();
+            }
+            return;
+        }
 
         let Some(preferred_profile) = select_preferred_a2dp_profile(&card, &cached_profile) else {
             error!("No suitable A2DP profile found");
@@ -955,8 +968,15 @@ fn parse_cards_from_pw_dump(objects: &[Value]) -> Vec<PwDeviceInfo> {
             .and_then(|p| p.get("device.name"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let profiles = info
-            .and_then(|i| i.get("params"))
+        let params = info.and_then(|i| i.get("params"));
+        let active_profile = params
+            .and_then(|p| p.get("Profile"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let profiles = params
             .and_then(|p| p.get("EnumProfile"))
             .and_then(Value::as_array)
             .map(|arr| {
@@ -970,7 +990,16 @@ fn parse_cards_from_pw_dump(objects: &[Value]) -> Vec<PwDeviceInfo> {
                             .and_then(Value::as_u64)
                             .and_then(|v| u32::try_from(v).ok())?;
                         let name = p.get("name").and_then(Value::as_str)?.to_string();
-                        Some(PwProfile { index, name })
+                        let priority = p
+                            .get("priority")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        Some(PwProfile {
+                            index,
+                            name,
+                            priority,
+                        })
                     })
                     .collect()
             })
@@ -979,6 +1008,7 @@ fn parse_cards_from_pw_dump(objects: &[Value]) -> Vec<PwDeviceInfo> {
             id,
             mac,
             device_name,
+            active_profile,
             profiles,
         });
     }
@@ -1027,24 +1057,42 @@ fn find_card_by_mac_sync(mac: &str) -> Option<PwDeviceInfo> {
     }
 }
 
+fn a2dp_profile_fallback_rank(name: &str) -> u8 {
+    match name {
+        "a2dp-sink" => 3,
+        "a2dp-sink-sbc" => 2,
+        "a2dp-sink-sbc_xq" => 1,
+        _ => 0,
+    }
+}
+
 fn select_preferred_a2dp_profile<'a>(
     card: &'a PwDeviceInfo,
     cached_profile: &str,
 ) -> Option<&'a PwProfile> {
     if !cached_profile.is_empty()
-        && let Some(p) = card.profiles.iter().find(|p| p.name == cached_profile)
+        && let Some(p) = card
+            .profiles
+            .iter()
+            .find(|p| p.name == cached_profile && p.name.starts_with("a2dp-sink"))
     {
         debug!("Using cached A2DP profile: {}", cached_profile);
         return Some(p);
     }
-    for name in ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"] {
-        if let Some(p) = card.profiles.iter().find(|p| p.name == name) {
-            info!("Selected best available A2DP profile: {}", name);
-            return Some(p);
-        }
+    let best = card
+        .profiles
+        .iter()
+        .filter(|p| p.name.starts_with("a2dp-sink"))
+        .max_by_key(|p| (p.priority, a2dp_profile_fallback_rank(&p.name)));
+    if let Some(p) = best {
+        info!(
+            "Selected best available A2DP profile: {} (priority {})",
+            p.name, p.priority
+        );
+    } else {
+        debug!("No suitable A2DP profile found");
     }
-    debug!("No suitable profile found");
-    None
+    best
 }
 
 fn parse_sink_id_for_mac(objects: &[Value], mac: &str) -> Option<u32> {
@@ -1313,6 +1361,80 @@ mod tests {
         );
         assert_eq!(parse_sink_id_for_mac(objects, ""), None);
         assert_eq!(parse_sink_id_for_mac(objects, "11:22:33:44:55:66"), None);
+    }
+
+    #[test]
+    fn selects_highest_priority_a2dp_profile_and_parses_active_profile() {
+        let sample: Value = serde_json::json!([
+            {
+                "id": 96,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.name": "bluez_card.30_82_16_15_66_1F",
+                        "api.bluez5.address": "30:82:16:15:66:1F"
+                    },
+                    "params": {
+                        "Profile": [
+                            { "index": 131076, "name": "a2dp-sink", "available": "yes", "priority": 133 }
+                        ],
+                        "EnumProfile": [
+                            { "index": 0, "name": "off", "available": "yes", "priority": 0 },
+                            { "index": 131073, "name": "a2dp-sink-sbc", "available": "yes", "priority": 132 },
+                            { "index": 131074, "name": "a2dp-sink-sbc_xq", "available": "yes", "priority": 131 },
+                            { "index": 131076, "name": "a2dp-sink", "available": "yes", "priority": 133 },
+                            { "index": 196865, "name": "headset-head-unit", "available": "yes", "priority": 6 }
+                        ]
+                    }
+                }
+            }
+        ]);
+        let objects = sample.as_array().unwrap();
+        let card = &parse_cards_from_pw_dump(objects)[0];
+        assert_eq!(card.active_profile.as_deref(), Some("a2dp-sink"));
+        assert_eq!(
+            select_preferred_a2dp_profile(card, "").map(|p| p.name.as_str()),
+            Some("a2dp-sink")
+        );
+        // Preserves cached A2DP profile when still available.
+        assert_eq!(
+            select_preferred_a2dp_profile(card, "a2dp-sink-sbc").map(|p| p.name.as_str()),
+            Some("a2dp-sink-sbc")
+        );
+        // Ignores non-A2DP cached profile.
+        assert_eq!(
+            select_preferred_a2dp_profile(card, "headset-head-unit").map(|p| p.name.as_str()),
+            Some("a2dp-sink")
+        );
+
+        // When priorities are equal/absent, fall back to a2dp-sink > sbc > sbc_xq.
+        let equal_prio = PwDeviceInfo {
+            id: 1,
+            mac: None,
+            device_name: None,
+            active_profile: Some("off".to_string()),
+            profiles: vec![
+                PwProfile {
+                    index: 131074,
+                    name: "a2dp-sink-sbc_xq".to_string(),
+                    priority: 0,
+                },
+                PwProfile {
+                    index: 131073,
+                    name: "a2dp-sink-sbc".to_string(),
+                    priority: 0,
+                },
+                PwProfile {
+                    index: 131076,
+                    name: "a2dp-sink".to_string(),
+                    priority: 0,
+                },
+            ],
+        };
+        assert_eq!(
+            select_preferred_a2dp_profile(&equal_prio, "").map(|p| p.name.as_str()),
+            Some("a2dp-sink")
+        );
     }
 
     #[test]

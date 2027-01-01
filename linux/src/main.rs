@@ -235,12 +235,9 @@ async fn async_main(
         None
     };
 
-    tokio::spawn(async move {
-        info!("Starting LE monitor...");
-        if let Err(e) = start_le_monitor(le_batt_tx).await {
-            log::error!("LE monitor error: {}", e);
-        }
-    });
+    // Pause BLE advertisement monitoring while AirPods are connected over BR/EDR to
+    // avoid 2.4 GHz radio contention and unnecessary reconnect attempts during playback.
+    let (le_pause_tx, le_pause_rx) = tokio::sync::watch::channel(false);
 
     info!("Listening for new connections.");
     info!("Checking for connected devices...");
@@ -281,6 +278,7 @@ async fn async_main(
                             .write()
                             .await
                             .insert(addr_str.clone(), airpods_device);
+                        let _ = le_pause_tx.send(true);
                         if let Err(e) = ui_tx.send(BluetoothUIMessage::DeviceConnected(addr_str)) {
                             warn!("Failed to send DeviceConnected UI message: {:?}", e);
                         }
@@ -295,6 +293,13 @@ async fn async_main(
             info!("No connected AirPods found.");
         }
     }
+
+    tokio::spawn(async move {
+        info!("Starting LE monitor...");
+        if let Err(e) = start_le_monitor(le_batt_tx, le_pause_rx).await {
+            log::error!("LE monitor error: {}", e);
+        }
+    });
 
     match find_other_managed_devices(&adapter, managed_devices_mac.clone()).await {
         Ok(devices) => {
@@ -418,6 +423,7 @@ async fn async_main(
                         let managers_rm = device_managers.clone();
                         let gens_rm = device_generations.clone();
                         let addr_rm = addr_str.clone();
+                        let le_pause_tx_rm = le_pause_tx.clone();
                         tokio_handle.spawn(async move {
                             let mut managers = managers_rm.write().await;
                             let still_disconnected = {
@@ -429,7 +435,12 @@ async fn async_main(
                             }
                             let removed = managers.remove(&addr_rm);
                             drop(managers);
-                            active_airpods_rm.write().await.remove(&addr_rm);
+                            let has_active_airpods = {
+                                let mut ap = active_airpods_rm.write().await;
+                                ap.remove(&addr_rm);
+                                !ap.is_empty()
+                            };
+                            let _ = le_pause_tx_rm.send(has_active_airpods);
                             active_nothing_rm.write().await.remove(&addr_rm);
                             if let Some(dm) = removed {
                                 if let Some(aacp) = dm.aacp() {
@@ -517,6 +528,7 @@ async fn async_main(
                     let stem_control_clone = stem_control.clone();
                     let active_airpods_clone = active_airpods.clone();
                     let gens_clone = device_generations.clone();
+                    let le_pause_tx_conn = le_pause_tx.clone();
                     tokio_handle.spawn(async move {
                         match AirPodsDevice::new(
                             addr,
@@ -549,6 +561,7 @@ async fn async_main(
                                     .write()
                                     .await
                                     .insert(addr_str.clone(), airpods_device);
+                                let _ = le_pause_tx_conn.send(true);
                                 if let Err(e) = ui_tx_clone
                                     .send(BluetoothUIMessage::DeviceConnected(addr_str.clone()))
                                 {
