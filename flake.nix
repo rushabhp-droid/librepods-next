@@ -75,5 +75,15 @@
           };
         }
       );
+
+      nixosModules = rec {
+        librepods = import ./nix/nixos-module.nix;
+        default = librepods;
+      };
+
+      homeManagerModules = rec {
+        librepods = import ./nix/hm-module.nix;
+        default = librepods;
+      };
     };
 }
