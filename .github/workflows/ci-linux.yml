@@ -10,7 +10,11 @@ on:
       - 'linux/**'
       - 'nix/**'
       - 'flake.nix'
+      - 'flake.lock'
+      - 'default.nix'
+      - 'shell.nix'
       - '.github/workflows/ci-linux.yml'
+      - '.github/workflows/nix-cachix.yml'
   pull_request:
     branches:
       - main
@@ -18,7 +22,11 @@ on:
       - 'linux/**'
       - 'nix/**'
       - 'flake.nix'
+      - 'flake.lock'
+      - 'default.nix'
+      - 'shell.nix'
       - '.github/workflows/ci-linux.yml'
+      - '.github/workflows/nix-cachix.yml'
   workflow_dispatch:
 
 jobs:
@@ -26,6 +34,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      should_release: ${{ steps.release.outputs.should_release }}
+      version: ${{ steps.release.outputs.version }}
 
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +111,27 @@ jobs:
           should_release="false"
           version=""
 
+          is_major_bump() {
+            local old_v="${1%%[-+]*}"
+            local new_v="${2%%[-+]*}"
+            local old_major old_minor _old_patch
+            local new_major new_minor _new_patch
+            IFS='.' read -r old_major old_minor _old_patch <<< "$old_v"
+            IFS='.' read -r new_major new_minor _new_patch <<< "$new_v"
+
+            if [[ ! "$old_major" =~ ^[0-9]+$ || ! "$old_minor" =~ ^[0-9]+$ || ! "$new_major" =~ ^[0-9]+$ || ! "$new_minor" =~ ^[0-9]+$ ]]; then
+              return 1
+            fi
+
+            if (( new_major > old_major )); then
+              return 0
+            fi
+            if (( old_major == 0 && new_major == 0 && new_minor > old_minor )); then
+              return 0
+            fi
+            return 1
+          }
+
           if [[ "$REF" == refs/tags/linux-v* ]]; then
             version="${REF_NAME#linux-v}"
             if [[ -n "$version" ]]; then
@@ -107,30 +139,17 @@ jobs:
             fi
           elif [[ "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" ]]; then
             version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' linux/Cargo.toml | head -n1)"
-            if [[ -n "$version" ]]; then
-              version_bumped="false"
-              if [[ -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-                old_version="$(git show "${BEFORE}:linux/Cargo.toml" 2>/dev/null | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n1 || true)"
-                if [[ -n "$old_version" && "$old_version" != "$version" ]]; then
-                  version_bumped="true"
-                fi
-              fi
-
-              subject="$(git log -1 --pretty=%s)"
-              commit_triggers_release="false"
-              re_release='^(release|chore\(release\)):'
-              re_breaking='^[a-z]+(\([^)]+\))?!:'
-              if [[ "$subject" =~ $re_release || "$subject" =~ $re_breaking ]]; then
-                commit_triggers_release="true"
-              fi
-
-              if [[ "$version_bumped" == "true" || "$commit_triggers_release" == "true" ]]; then
+            if [[ -n "$version" && -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              old_version="$(git show "${BEFORE}:linux/Cargo.toml" 2>/dev/null | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n1 || true)"
+              if [[ -n "$old_version" ]] && is_major_bump "$old_version" "$version"; then
                 existing_tag="$(git ls-remote --tags origin "refs/tags/linux-v${version}")"
                 if [[ -z "$existing_tag" ]]; then
                   should_release="true"
                 else
                   echo "Tag linux-v${version} already exists on origin; skipping release."
                 fi
+              else
+                echo "No major version bump detected (${old_version:-unknown} -> ${version}); skipping release and Cachix push."
               fi
             fi
           fi
@@ -184,3 +203,10 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  cachix:
+    needs: [build]
+    if: needs.build.outputs.should_release == 'true'
+    uses: ./.github/workflows/nix-cachix.yml
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}

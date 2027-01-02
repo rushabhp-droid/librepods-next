@@ -1,0 +1,46 @@
+name: Nix Cachix
+
+on:
+  workflow_call:
+    secrets:
+      CACHIX_AUTH_TOKEN:
+        required: true
+  workflow_dispatch:
+
+jobs:
+  cachix:
+    name: Build & Push to Cachix (librepods)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Cachix
+        uses: cachix/cachix-action@v16
+        with:
+          name: librepods
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+
+      - name: Build and push nix/package.nix
+        run: |
+          set -euo pipefail
+          pkg_out="$(nix build --no-link --print-out-paths --impure \
+            --expr 'let pkgs = import (builtins.getFlake (toString ./.)).inputs.nixpkgs { }; in pkgs.callPackage ./nix/package.nix { }')"
+          echo "Pushing package output: ${pkg_out}"
+          cachix push librepods "${pkg_out}"
+
+      - name: Build and push flake devShell closure
+        run: |
+          set -euo pipefail
+          nix develop --profile /tmp/librepods-devshell --command true
+          echo "Pushing devShell closure: /tmp/librepods-devshell"
+          cachix push librepods /tmp/librepods-devshell
