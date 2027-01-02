@@ -1,4 +1,3 @@
-{ self }:
 {
   config,
   lib,
@@ -14,8 +13,8 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "inputs.librepods.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+      default = pkgs.callPackage ./package.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
       description = "The LibrePods package to install.";
     };
 
