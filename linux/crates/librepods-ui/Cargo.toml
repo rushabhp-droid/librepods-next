@@ -7,11 +7,11 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-ab_glyph = "0.2.32"
+ab_glyph = "0.2.33"
 bluer = { workspace = true }
 gtk4 = { version = "0.11", features = ["v4_14"] }
-image = { version = "0.25.8", default-features = false }
-imageproc = { version = "0.26.1", default-features = false, features = ["text"] }
+image = { version = "0.25.10", default-features = false }
+imageproc = { version = "0.27.0", default-features = false, features = ["text"] }
 ksni = { workspace = true }
 libadwaita = { version = "0.9", features = ["v1_5"] }
 librepods-bluetooth = { path = "../librepods-bluetooth" }

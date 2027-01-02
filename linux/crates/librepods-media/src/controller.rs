@@ -1,7 +1,9 @@
 use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use librepods_bluetooth::aacp::AACPManager;
-use librepods_core::protocol_types::{ControlCommandIdentifiers, EarDetectionStatus};
+use librepods_core::protocol_types::{
+    AudioSource, AudioSourceType, ControlCommandIdentifiers, EarDetectionStatus,
+};
 use log::{debug, error, info, warn};
 use serde_json::Value;
 use std::io::{self, Read};
@@ -41,6 +43,8 @@ struct MediaControllerState {
     conv_conversation_started: bool,
     conv_generation: u64,
     playback_listener_running: bool,
+    other_device_took_over: bool,
+    disconnected_because_reversed: bool,
 }
 
 impl MediaControllerState {
@@ -56,8 +60,27 @@ impl MediaControllerState {
             conv_conversation_started: false,
             conv_generation: 0,
             playback_listener_running: false,
+            other_device_took_over: false,
+            disconnected_because_reversed: false,
         }
     }
+}
+
+fn should_take_over_on_playback(
+    has_in_ear: bool,
+    disconnected_because_reversed: bool,
+    owns: bool,
+    audio_source: Option<&AudioSource>,
+    local_mac: &str,
+) -> bool {
+    if !has_in_ear || disconnected_because_reversed {
+        return false;
+    }
+    let already_local = owns
+        && audio_source.is_none_or(|src| {
+            src.r#type == AudioSourceType::None || src.mac.eq_ignore_ascii_case(local_mac)
+        });
+    !already_local
 }
 
 #[derive(Clone)]
@@ -73,6 +96,20 @@ impl MediaController {
         MediaController {
             state: Arc::new(Mutex::new(state)),
         }
+    }
+
+    pub async fn set_other_device_took_over(&self, took_over: bool) {
+        self.state.lock().await.other_device_took_over = took_over;
+    }
+
+    pub async fn set_disconnected_because_reversed(&self, reversed: bool) {
+        self.state.lock().await.disconnected_because_reversed = reversed;
+    }
+
+    pub async fn clear_takeover_state(&self) {
+        let mut state = self.state.lock().await;
+        state.other_device_took_over = false;
+        state.disconnected_because_reversed = false;
     }
 
     pub async fn start_playback_listener(
@@ -104,16 +141,23 @@ impl MediaController {
         info!("Starting playback listener loop");
         let (playing_tx, mut playing_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let aacp_for_stop = aacp_manager.clone();
-        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop_flag);
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        struct StopOnDrop(std::sync::mpsc::Sender<()>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let _stop_guard = StopOnDrop(stop_tx);
 
         // Reuse a single persistent D-Bus session connection instead of opening a
-        // new connection every 1000 ms.
+        // new connection every 1000 ms, and wake immediately on drop when AirPods disconnect.
         std::thread::Builder::new()
             .name("librepods-mpris".into())
             .spawn(move || {
                 let mut conn_opt = Connection::new_session().ok();
-                while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                loop {
                     if conn_opt.is_none() {
                         conn_opt = Connection::new_session().ok();
                     }
@@ -124,7 +168,10 @@ impl MediaController {
                     if playing_tx.send(is_playing).is_err() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(1000));
+                    match stop_rx.recv_timeout(Duration::from_millis(1000)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
                 }
             })
             .ok();
@@ -139,30 +186,44 @@ impl MediaController {
             let was_playing = state.is_playing;
             state.is_playing = is_playing;
             let local_mac = state.local_mac.clone();
+            let disconnected_because_reversed = state.disconnected_because_reversed;
             drop(state);
 
             if !was_playing && is_playing {
-                let (has_in_ear, connected_devices) = {
+                let (has_in_ear, owns, audio_source, connected_devices) = {
                     let aacp_state = aacp_manager.state.lock().await;
                     (
                         aacp_state
                             .ear_detection_status
                             .contains(&EarDetectionStatus::InEar),
+                        aacp_state.owns,
+                        aacp_state.audio_source.clone(),
                         aacp_state.connected_devices.clone(),
                     )
                 };
-                if !has_in_ear {
-                    info!("Media playback started but buds not in ear, skipping takeover");
+                if !should_take_over_on_playback(
+                    has_in_ear,
+                    disconnected_because_reversed,
+                    owns,
+                    audio_source.as_ref(),
+                    &local_mac,
+                ) {
+                    debug!(
+                        "Skipping playback takeover (in_ear={}, reversed={}, owns={}, audio_source={:?})",
+                        has_in_ear, disconnected_because_reversed, owns, audio_source
+                    );
                     continue;
                 }
                 info!("Media playback started, taking ownership and activating a2dp");
+                aacp_manager.set_owns(true).await;
+                self.clear_takeover_state().await;
                 let _ = control_tx.send((ControlCommandIdentifiers::OwnsConnection, vec![0x01]));
                 self.activate_a2dp_profile().await;
 
                 info!("already connected locally, hijacking connection by asking AirPods");
 
                 for device in connected_devices {
-                    if device.mac != local_mac {
+                    if !device.mac.eq_ignore_ascii_case(&local_mac) {
                         if let Err(e) = aacp_manager
                             .send_media_information(&local_mac, &device.mac, true)
                             .await
@@ -184,7 +245,6 @@ impl MediaController {
                 debug!("completed playback takeover process");
             }
         }
-        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn check_if_playing_with_conn(conn: &Connection) -> bool {
@@ -1453,5 +1513,60 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn playback_takeover_guard_skips_when_already_owned_or_reversed() {
+        let local = "AA:BB:CC:DD:EE:FF";
+        let remote = AudioSource {
+            mac: "11:22:33:44:55:66".to_string(),
+            r#type: AudioSourceType::Media,
+        };
+        let local_src = AudioSource {
+            mac: local.to_string(),
+            r#type: AudioSourceType::Media,
+        };
+        let none_src = AudioSource {
+            mac: "11:22:33:44:55:66".to_string(),
+            r#type: AudioSourceType::None,
+        };
+
+        assert!(!should_take_over_on_playback(
+            false, false, false, None, local
+        ));
+        assert!(!should_take_over_on_playback(
+            true,
+            true,
+            false,
+            Some(&remote),
+            local
+        ));
+        assert!(!should_take_over_on_playback(
+            true, false, true, None, local
+        ));
+        assert!(!should_take_over_on_playback(
+            true,
+            false,
+            true,
+            Some(&local_src),
+            local
+        ));
+        assert!(!should_take_over_on_playback(
+            true,
+            false,
+            true,
+            Some(&none_src),
+            local
+        ));
+        assert!(should_take_over_on_playback(
+            true, false, false, None, local
+        ));
+        assert!(should_take_over_on_playback(
+            true,
+            false,
+            true,
+            Some(&remote),
+            local
+        ));
     }
 }

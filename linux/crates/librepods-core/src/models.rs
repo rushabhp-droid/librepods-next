@@ -1,5 +1,6 @@
 use crate::protocol_types::{
-    AirPodsLEKeys, BatteryInfo, ControlCommandIdentifiers, ControlCommandStatus,
+    AirPodsLEKeys, BatteryInfo, ControlCommandIdentifiers, ControlCommandStatus, CustomEq,
+    HeadphoneAccommodation,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
@@ -539,6 +540,12 @@ pub struct AirPodsState {
     pub hearing_aid_enrolled: u8,
     pub hearing_aid_enabled: bool,
     pub hearing_assist_enabled: bool,
+    pub owns_connection: bool,
+    pub other_device_took_over: bool,
+    pub disconnected_because_reversed: bool,
+    pub takeover_peer_name: Option<String>,
+    pub custom_eq: CustomEq,
+    pub headphone_accommodation: HeadphoneAccommodation,
     pub battery: Vec<BatteryInfo>,
 }
 
@@ -574,6 +581,12 @@ impl AirPodsState {
             hearing_aid_enrolled: 0x02,
             hearing_aid_enabled: false,
             hearing_assist_enabled: false,
+            owns_connection: false,
+            other_device_took_over: false,
+            disconnected_because_reversed: false,
+            takeover_peer_name: None,
+            custom_eq: CustomEq::default(),
+            headphone_accommodation: HeadphoneAccommodation::default(),
             battery,
         };
 
@@ -721,6 +734,18 @@ impl AirPodsState {
             ControlCommandIdentifiers::HearingAssistConfig => {
                 if let Some(b) = first {
                     self.hearing_assist_enabled = b == 0x01;
+                    return true;
+                }
+            }
+            ControlCommandIdentifiers::OwnsConnection => {
+                if let Some(b) = first {
+                    let owns = b != 0x00;
+                    self.owns_connection = owns;
+                    if owns {
+                        self.other_device_took_over = false;
+                        self.disconnected_because_reversed = false;
+                        self.takeover_peer_name = None;
+                    }
                     return true;
                 }
             }
@@ -1034,5 +1059,29 @@ mod tests {
                 .toggled_listening_mode_config(AirPodsNoiseControlMode::NoiseCancellation)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn owns_connection_regain_clears_takeover_state() {
+        let mut state = AirPodsState::from_control_commands("Test".into(), vec![], &[]);
+        state.other_device_took_over = true;
+        state.disconnected_because_reversed = true;
+        state.takeover_peer_name = Some("Phone".into());
+
+        assert!(
+            state
+                .apply_control_command(&cmd(ControlCommandIdentifiers::OwnsConnection, vec![0x00]))
+        );
+        assert!(!state.owns_connection);
+        assert!(state.other_device_took_over);
+
+        assert!(
+            state
+                .apply_control_command(&cmd(ControlCommandIdentifiers::OwnsConnection, vec![0x01]))
+        );
+        assert!(state.owns_connection);
+        assert!(!state.other_device_took_over);
+        assert!(!state.disconnected_because_reversed);
+        assert_eq!(state.takeover_peer_name, None);
     }
 }

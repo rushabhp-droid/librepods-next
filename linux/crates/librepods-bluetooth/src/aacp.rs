@@ -34,6 +34,7 @@ pub mod opcodes {
     pub const HEADTRACKING: u8 = 0x17;
     pub const TIPI_3: u8 = 0x0C;
     pub const MICROPHONE_STREAM: u8 = 0x58;
+    pub const CUSTOM_EQ: u8 = 0x63;
 }
 
 pub struct AACPManagerState {
@@ -49,8 +50,12 @@ pub struct AACPManagerState {
     pub conversational_awareness_status: u8,
     pub old_ear_detection_status: Vec<EarDetectionStatus>,
     pub ear_detection_status: Vec<EarDetectionStatus>,
+    pub custom_eq: CustomEq,
+    pub headphone_accommodation: HeadphoneAccommodation,
+    pub local_mac: String,
     event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
     mic_tx: Option<mpsc::Sender<MicrophoneFrame>>,
+    move_back_tx: Option<mpsc::UnboundedSender<()>>,
     pub devices: HashMap<String, DeviceData>,
     pub airpods_mac: Option<Address>,
 }
@@ -70,11 +75,40 @@ impl AACPManagerState {
             conversational_awareness_status: 0,
             old_ear_detection_status: Vec::new(),
             ear_detection_status: Vec::new(),
+            custom_eq: CustomEq::default(),
+            headphone_accommodation: HeadphoneAccommodation::default(),
+            local_mac: String::new(),
             event_tx: None,
             mic_tx: None,
+            move_back_tx: None,
             devices,
             airpods_mac: None,
         }
+    }
+
+    /// Releases per-connection buffers, channels, and subscribers so disconnected
+    /// idle mode retains minimal memory.
+    fn clear_session(&mut self) {
+        self.sender = None;
+        self.owns = false;
+        self.old_connected_devices.clear();
+        self.old_connected_devices.shrink_to_fit();
+        self.connected_devices.clear();
+        self.connected_devices.shrink_to_fit();
+        self.control_command_status_list.clear();
+        self.control_command_status_list.shrink_to_fit();
+        self.control_command_subscribers.clear();
+        self.control_command_subscribers.shrink_to_fit();
+        self.battery_info.clear();
+        self.battery_info.shrink_to_fit();
+        self.old_ear_detection_status.clear();
+        self.old_ear_detection_status.shrink_to_fit();
+        self.ear_detection_status.clear();
+        self.ear_detection_status.shrink_to_fit();
+        self.audio_source = None;
+        self.event_tx = None;
+        self.mic_tx = None;
+        self.move_back_tx = None;
     }
 }
 
@@ -120,11 +154,7 @@ impl AACPManager {
 
     pub async fn disconnect(&self) {
         self.tasks.lock().await.abort_all();
-        let mut state = self.state.lock().await;
-        state.sender = None;
-        state.owns = false;
-        state.connected_devices.clear();
-        state.control_command_status_list.clear();
+        self.state.lock().await.clear_session();
     }
 
     async fn send_packet(&self, data: Vec<u8>) -> Result<()> {
@@ -164,6 +194,45 @@ impl AACPManager {
     pub async fn set_mic_channel(&self, tx: Option<mpsc::Sender<MicrophoneFrame>>) {
         let mut state = self.state.lock().await;
         state.mic_tx = tx;
+    }
+
+    pub async fn set_move_back_channel(&self, tx: mpsc::UnboundedSender<()>) {
+        let mut state = self.state.lock().await;
+        state.move_back_tx = Some(tx);
+    }
+
+    pub async fn request_move_back(&self) -> bool {
+        let tx = {
+            let state = self.state.lock().await;
+            state.move_back_tx.clone()
+        };
+        tx.is_some_and(|ch| ch.send(()).is_ok())
+    }
+
+    pub async fn set_owns(&self, owns: bool) {
+        let mut state = self.state.lock().await;
+        state.owns = owns;
+    }
+
+    pub async fn set_local_mac(&self, mac: String) {
+        let mut state = self.state.lock().await;
+        state.local_mac = mac;
+    }
+
+    pub async fn send_custom_eq(&self, eq: CustomEq) -> Result<()> {
+        let eq = CustomEq::new_clamped(eq.enabled, eq.low, eq.mid, eq.high);
+        self.send_data_packet(&eq.to_packet_payload()).await?;
+        let mut state = self.state.lock().await;
+        state.custom_eq = eq;
+        Ok(())
+    }
+
+    pub async fn send_headphone_accommodation(&self, ha: &HeadphoneAccommodation) -> Result<()> {
+        let packet = ha.to_packet();
+        self.send_packet(packet.to_vec()).await?;
+        let mut state = self.state.lock().await;
+        state.headphone_accommodation = *ha;
+        Ok(())
     }
 
     pub fn try_clear_mic_channel(&self) {
@@ -618,14 +687,16 @@ impl AACPManager {
                 info!("Received Audio Source: {:?}", state.audio_source);
             }
             opcodes::CONNECTED_DEVICES => {
-                if payload.len() < 3 {
+                // Wire format: [0..4] header, [4] opcode (payload[0]), [5..8] reserved,
+                // [8] count (payload[4]), [9..] repeating 8-byte entries (payload[5..]).
+                if payload.len() < 5 {
                     error!(
                         "Connected Devices packet too short: {}",
                         hex::encode(payload)
                     );
                     return;
                 }
-                let count = payload[2] as usize;
+                let count = payload[4] as usize;
                 let required = match count.checked_mul(8).and_then(|n| n.checked_add(5)) {
                     Some(n) => n,
                     None => {
@@ -654,13 +725,10 @@ impl AACPManager {
                     });
                 }
                 let mut state = state_arc.lock().await;
-                state.old_connected_devices = state.connected_devices.clone();
-                state.connected_devices = devices.clone();
+                let old_devices = std::mem::replace(&mut state.connected_devices, devices.clone());
+                state.old_connected_devices = old_devices.clone();
                 if let Some(ref tx) = state.event_tx {
-                    let _ = tx.send(AACPEvent::ConnectedDevices(
-                        state.old_connected_devices.clone(),
-                        devices,
-                    ));
+                    let _ = tx.send(AACPEvent::ConnectedDevices(old_devices, devices));
                 }
                 info!("Received Connected Devices: {:?}", state.connected_devices);
             }
@@ -675,14 +743,58 @@ impl AACPManager {
                 let packet_string = String::from_utf8_lossy(&payload[2..]);
                 info!("Received Smart Routing Response: {}", packet_string);
                 if packet_string.contains("SetOwnershipToFalse") {
-                    info!("Received OwnershipToFalse request");
+                    let reason_reverse_tapped = packet_string.contains("ReverseBannerTapped");
+                    info!(
+                        "Received OwnershipToFalse request (reason_reverse_tapped={})",
+                        reason_reverse_tapped
+                    );
+                    let mut state = state_arc.lock().await;
+                    state.owns = false;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::OwnershipToFalseRequest {
+                            reason_reverse_tapped,
+                        });
+                    }
+                }
+                if packet_string.contains("ShowNearbyUI") {
+                    info!("Received ShowNearbyUI smart routing event");
                     if let Some(ref tx) = state_arc.lock().await.event_tx {
-                        let _ = tx.send(AACPEvent::OwnershipToFalseRequest);
+                        let _ = tx.send(AACPEvent::ShowNearbyUI);
                     }
                 }
             }
             opcodes::EQ_DATA => {
-                debug!("Received EQ Data");
+                if let Some(ha) = HeadphoneAccommodation::from_packet(packet) {
+                    let mut state = state_arc.lock().await;
+                    state.headphone_accommodation = ha;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::HeadphoneAccommodation(ha));
+                    }
+                    info!(
+                        "Received Headphone Accommodations (media={}, phone={}, bands={:?})",
+                        ha.eq_on_media, ha.eq_on_phone, ha.bands
+                    );
+                } else {
+                    debug!(
+                        "Received invalid/unexpected EQ Data (0x53) packet (len={})",
+                        packet.len()
+                    );
+                }
+            }
+            opcodes::CUSTOM_EQ => {
+                if let Some(eq) = CustomEq::from_packet(packet) {
+                    let mut state = state_arc.lock().await;
+                    state.custom_eq = eq;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::CustomEq(eq));
+                    }
+                    info!("Received Custom EQ: {:?}", eq);
+                } else {
+                    debug!(
+                        "Received invalid/truncated Custom EQ (0x63) packet: {}",
+                        hex::encode(packet)
+                    );
+                }
             }
             _ => debug!("Received unknown packet with opcode {:#04x}", opcode),
         }
@@ -864,34 +976,8 @@ impl AACPManager {
         target_mac_address: &str,
         streaming_state: bool,
     ) -> Result<()> {
-        let mut buffer = Vec::with_capacity(140);
-        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
-        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
-        buffer.extend_from_slice(&target_mac_bytes);
-        buffer.extend_from_slice(&[0x82, 0x00]);
-        buffer.extend_from_slice(&[0x01, 0xE5, 0x4A]);
-        buffer.extend_from_slice(b"PlayingApp");
-        buffer.push(0x56);
-        buffer.extend_from_slice(b"com.google.ios.youtube");
-        buffer.push(0x52);
-        buffer.extend_from_slice(b"HostStreamingState");
-        buffer.push(0x42);
-        buffer.extend_from_slice(if streaming_state { b"YES" } else { b"NO" });
-        buffer.push(0x49);
-        buffer.extend_from_slice(b"btAddress");
-        buffer.push(0x51);
-        buffer.extend_from_slice(self_mac_address.as_bytes());
-        buffer.extend_from_slice(b"btName");
-        buffer.push(0x43);
-        buffer.extend_from_slice(b"Mac");
-        buffer.push(0x58);
-        buffer.extend_from_slice(b"otherDevice");
-        buffer.extend_from_slice(b"AudioCategory");
-        buffer.extend_from_slice(&[0x31, 0x2D, 0x01]);
-
-        while buffer.len() < 140 {
-            buffer.push(0x00);
-        }
+        let buffer =
+            build_media_information_packet(self_mac_address, target_mac_address, streaming_state)?;
         self.send_data_packet(&buffer).await
     }
 
@@ -957,28 +1043,7 @@ impl AACPManager {
         self_mac_address: &str,
         target_mac_address: &str,
     ) -> Result<()> {
-        let mut buffer = Vec::with_capacity(88);
-        buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
-        let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
-        buffer.extend_from_slice(&target_mac_bytes);
-        buffer.extend_from_slice(&[0x4E, 0x00]);
-        buffer.extend_from_slice(&[0x01, 0xE5]);
-        buffer.extend_from_slice(&[0x48, 0x69]);
-        buffer.extend_from_slice(b"idleTime");
-        buffer.extend_from_slice(&[0x08, 0x47]);
-        buffer.extend_from_slice(b"newTipi");
-        buffer.extend_from_slice(&[0x01, 0x49]);
-        buffer.extend_from_slice(b"btAddress");
-        buffer.push(0x51);
-        buffer.extend_from_slice(self_mac_address.as_bytes());
-        buffer.push(0x46);
-        buffer.extend_from_slice(b"btName");
-        buffer.push(0x43);
-        buffer.extend_from_slice(b"Mac");
-        buffer.push(0x50);
-        buffer.extend_from_slice(b"nearbyAudioScore");
-        buffer.push(0x0E);
-
+        let buffer = build_add_tipi_device_packet(self_mac_address, target_mac_address)?;
         self.send_data_packet(&buffer).await
     }
 
@@ -1015,6 +1080,85 @@ fn parse_mac_reversed_result(mac: &str) -> Result<[u8; 6]> {
             format!("Invalid MAC address: {}", mac),
         ))
     })
+}
+
+fn build_media_information_packet(
+    self_mac_address: &str,
+    target_mac_address: &str,
+    streaming_state: bool,
+) -> Result<Vec<u8>> {
+    // Validate both MAC addresses so self_mac_address is always a 17-byte ASCII string (OPACK 0x51).
+    let _ = parse_mac_reversed_result(self_mac_address)?;
+    let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
+
+    let mut body = Vec::with_capacity(126);
+    body.extend_from_slice(&[0x01, 0xE5]);
+    body.push(0x4A);
+    body.extend_from_slice(b"PlayingApp");
+    body.push(0x56);
+    body.extend_from_slice(b"com.google.ios.youtube");
+    body.push(0x52);
+    body.extend_from_slice(b"HostStreamingState");
+    if streaming_state {
+        body.push(0x43);
+        body.extend_from_slice(b"YES");
+    } else {
+        body.push(0x42);
+        body.extend_from_slice(b"NO");
+    }
+    body.push(0x49);
+    body.extend_from_slice(b"btAddress");
+    body.push(0x40 + self_mac_address.len() as u8);
+    body.extend_from_slice(self_mac_address.as_bytes());
+    body.push(0x46);
+    body.extend_from_slice(b"btName");
+    body.push(0x43);
+    body.extend_from_slice(b"Mac");
+    body.push(0x58);
+    body.extend_from_slice(b"otherDeviceAudioCategory");
+    body.extend_from_slice(&[0x31, 0x2D, 0x01]);
+
+    let body_len = u16::try_from(body.len()).map_err(|_| {
+        Error::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Media information packet exceeds u16 length",
+        ))
+    })?;
+
+    let mut buffer = Vec::with_capacity(10 + body.len());
+    buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+    buffer.extend_from_slice(&target_mac_bytes);
+    buffer.extend_from_slice(&body_len.to_le_bytes());
+    buffer.extend_from_slice(&body);
+    Ok(buffer)
+}
+
+fn build_add_tipi_device_packet(
+    self_mac_address: &str,
+    target_mac_address: &str,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(88);
+    buffer.extend_from_slice(&[opcodes::SMART_ROUTING, 0x00]);
+    let target_mac_bytes = parse_mac_reversed_result(target_mac_address)?;
+    buffer.extend_from_slice(&target_mac_bytes);
+    buffer.extend_from_slice(&[0x4E, 0x00]);
+    buffer.extend_from_slice(&[0x01, 0xE5]);
+    buffer.push(0x48);
+    buffer.extend_from_slice(b"idleTime");
+    buffer.extend_from_slice(&[0x08, 0x47]);
+    buffer.extend_from_slice(b"newTipi");
+    buffer.extend_from_slice(&[0x01, 0x49]);
+    buffer.extend_from_slice(b"btAddress");
+    buffer.push(0x51);
+    buffer.extend_from_slice(self_mac_address.as_bytes());
+    buffer.push(0x46);
+    buffer.extend_from_slice(b"btName");
+    buffer.push(0x43);
+    buffer.extend_from_slice(b"Mac");
+    buffer.push(0x50);
+    buffer.extend_from_slice(b"nearbyAudioScore");
+    buffer.push(0x0E);
+    Ok(buffer)
 }
 
 fn merge_airpods_information(
@@ -1074,11 +1218,7 @@ async fn recv_thread(state: Arc<Mutex<AACPManagerState>>, sp: Arc<SeqPacket>) {
     info!(
         "Disconnected, clearing state variables (owns=false, connected_devices=empty, control_command_status_list=empty)."
     );
-    let mut state = state.lock().await;
-    state.sender = None;
-    state.owns = false;
-    state.connected_devices.clear();
-    state.control_command_status_list.clear();
+    state.lock().await.clear_session();
 }
 
 async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
@@ -1150,8 +1290,11 @@ mod tests {
         manager
             .receive_packet(&packet(
                 opcodes::CONNECTED_DEVICES,
-                &[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0],
+                &[0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
             ))
+            .await;
+        manager
+            .receive_packet(&packet(opcodes::CONNECTED_DEVICES, &[0x00, 0x00, 0x00]))
             .await;
         manager
             .receive_packet(&packet(opcodes::SMART_ROUTING_RESP, &[]))
@@ -1314,12 +1457,13 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         manager.set_event_channel(tx).await;
 
+        // Real wire format: payload[1..4] reserved, payload[4] (packet[8]) = count,
+        // payload[5..] (packet[9..]) = 8-byte device entries.
         let pkt = packet(
             opcodes::CONNECTED_DEVICES,
             &[
-                0x00, 0x01, // count = 1
-                0x00, 0x00, // padding before MAC
-                0xD0, 0x57, 0x7E, 0xD8, 0x01, 0x84, 0x02, 0x07, // info1, info2
+                0x00, 0x00, 0x00, 0x01, // count = 1 at payload[4]
+                0xD0, 0x57, 0x7E, 0xD8, 0x01, 0x84, 0x02, 0x07, // MAC, info1, info2
             ],
         );
         manager.receive_packet(&pkt).await;
@@ -1333,6 +1477,98 @@ mod tests {
             }
             other => panic!("Unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn parses_smart_routing_resp_reverse_and_show_nearby_ui() {
+        let manager = AACPManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager.set_event_channel(tx).await;
+        manager.set_owns(true).await;
+
+        let mut body = vec![0x00];
+        body.extend_from_slice(b"audioRoutingSetOwnershipToFalse ReverseBannerTapped");
+        manager
+            .receive_packet(&packet(opcodes::SMART_ROUTING_RESP, &body))
+            .await;
+        assert!(!manager.state.lock().await.owns);
+        match rx.try_recv().unwrap() {
+            AACPEvent::OwnershipToFalseRequest {
+                reason_reverse_tapped,
+            } => assert!(reason_reverse_tapped),
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        let mut nearby = vec![0x00];
+        nearby.extend_from_slice(b"SmartRoutingKeyShowNearbyUI");
+        manager
+            .receive_packet(&packet(opcodes::SMART_ROUTING_RESP, &nearby))
+            .await;
+        assert!(matches!(rx.try_recv().unwrap(), AACPEvent::ShowNearbyUI));
+    }
+
+    #[tokio::test]
+    async fn parses_custom_eq_and_headphone_accommodation_packets() {
+        let manager = AACPManager::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager.set_event_channel(tx).await;
+
+        let eq = CustomEq::new_clamped(true, 40, 55, 70);
+        let mut eq_pkt = HEADER_BYTES.to_vec();
+        eq_pkt.extend_from_slice(&eq.to_packet_payload());
+        manager.receive_packet(&eq_pkt).await;
+        assert_eq!(manager.state.lock().await.custom_eq, eq);
+        assert!(matches!(rx.try_recv().unwrap(), AACPEvent::CustomEq(received) if received == eq));
+
+        let ha = HeadphoneAccommodation {
+            eq_on_media: true,
+            eq_on_phone: true,
+            bands: [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 1.5, 0.5],
+        };
+        let ha_pkt = ha.to_packet();
+        manager.receive_packet(&ha_pkt).await;
+        assert_eq!(manager.state.lock().await.headphone_accommodation, ha);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AACPEvent::HeadphoneAccommodation(received) if received == ha
+        ));
+    }
+
+    #[test]
+    fn build_add_tipi_device_packet_matches_declared_length() {
+        let pkt = build_add_tipi_device_packet("D0:57:7E:D8:01:84", "3C:B0:ED:81:DB:6A").unwrap();
+        let declared_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
+        assert_eq!(declared_len, pkt.len() - 10);
+        assert_eq!(&pkt[10..12], &[0x01, 0xE5]);
+        assert_eq!(pkt[12], 0x48);
+        assert_eq!(&pkt[13..21], b"idleTime");
+        assert_eq!(pkt.len(), 88);
+    }
+
+    #[test]
+    fn build_media_information_packet_has_valid_opack_tags_and_length() {
+        for (streaming, expected_state, expected_len) in [
+            (true, &b"\x43YES"[..], 126usize),
+            (false, &b"\x42NO"[..], 125usize),
+        ] {
+            let pkt =
+                build_media_information_packet("D0:57:7E:D8:01:84", "3C:B0:ED:81:DB:6A", streaming)
+                    .unwrap();
+            let declared_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
+            assert_eq!(declared_len, expected_len);
+            assert_eq!(declared_len, pkt.len() - 10);
+            assert!(
+                pkt.windows(expected_state.len())
+                    .any(|w| w == expected_state)
+            );
+            assert!(pkt.windows(7).any(|w| w == b"\x46btName"));
+            assert!(
+                pkt.windows(25)
+                    .any(|w| w == b"\x58otherDeviceAudioCategory")
+            );
+        }
+
+        assert!(build_media_information_packet("bad-mac", "3C:B0:ED:81:DB:6A", true).is_err());
     }
 
     #[tokio::test]

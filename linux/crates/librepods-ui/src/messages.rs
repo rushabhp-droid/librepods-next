@@ -8,4 +8,10 @@ pub enum BluetoothUIMessage {
     DeviceConnected(String),    // mac
     DeviceDisconnected(String), // mac
     AACPUIEvent(String, AACPEvent),
+    ShowTakeoverNotification {
+        mac: String,
+        peer_name: Option<String>,
+        reversed: bool,
+    },
+    ClearTakeoverNotification(String),
 }

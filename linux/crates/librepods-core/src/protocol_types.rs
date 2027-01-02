@@ -304,6 +304,156 @@ pub fn parse_microphone_stream_packet(packet: &[u8]) -> Vec<MicrophoneFrame> {
     frames
 }
 
+pub const HEADPHONE_ACCOMMODATION_PACKET_LEN: usize = 140;
+pub const HEADPHONE_ACCOMMODATION_BANDS: usize = 8;
+
+/// Three-band Custom Equalizer state (AACP opcode `0x63`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomEq {
+    pub enabled: bool,
+    pub low: u8,
+    pub mid: u8,
+    pub high: u8,
+}
+
+impl Default for CustomEq {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            low: 50,
+            mid: 50,
+            high: 50,
+        }
+    }
+}
+
+impl CustomEq {
+    pub const fn new_clamped(enabled: bool, low: u8, mid: u8, high: u8) -> Self {
+        Self {
+            enabled,
+            low: if low > 100 { 100 } else { low },
+            mid: if mid > 100 { 100 } else { mid },
+            high: if high > 100 { 100 } else { high },
+        }
+    }
+
+    pub const fn state_byte(self) -> u8 {
+        if self.enabled { 0x02 } else { 0x01 }
+    }
+
+    /// Encodes the AACP data payload (excluding the 4-byte `[0x04, 0x00, 0x04, 0x00]` header).
+    pub const fn to_packet_payload(self) -> [u8; 9] {
+        [
+            0x63,
+            0x00,
+            0x05,
+            0x00,
+            0x01,
+            self.state_byte(),
+            self.low,
+            self.mid,
+            self.high,
+        ]
+    }
+
+    /// Parses a full AACP `0x63` packet (including the 4-byte header).
+    pub fn from_packet(packet: &[u8]) -> Option<Self> {
+        if packet.len() < 13 || packet[4] != 0x63 {
+            return None;
+        }
+        let data = &packet[6..];
+        let _length = u16::from_le_bytes([data[0], data[1]]);
+        let state = data[3];
+        let low = data[4].min(100);
+        let mid = data[5].min(100);
+        let high = data[6].min(100);
+        Some(Self {
+            enabled: state == 0x02,
+            low,
+            mid,
+            high,
+        })
+    }
+}
+
+/// Eight-band Headphone Accommodations EQ state (AACP opcode `0x53`).
+///
+/// Flag byte order uses `packet[10] = eq_on_media` and `packet[11] = eq_on_phone`
+/// consistently for both parsing and encoding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadphoneAccommodation {
+    pub eq_on_media: bool,
+    pub eq_on_phone: bool,
+    pub bands: [f32; HEADPHONE_ACCOMMODATION_BANDS],
+}
+
+impl Default for HeadphoneAccommodation {
+    fn default() -> Self {
+        Self {
+            eq_on_media: false,
+            eq_on_phone: false,
+            bands: [0.0; HEADPHONE_ACCOMMODATION_BANDS],
+        }
+    }
+}
+
+impl HeadphoneAccommodation {
+    /// Parses a full 140-byte AACP `0x53` packet (including the 4-byte header).
+    pub fn from_packet(packet: &[u8]) -> Option<Self> {
+        if packet.len() != HEADPHONE_ACCOMMODATION_PACKET_LEN
+            || packet[4] != 0x53
+            || packet[6] != 0x84
+        {
+            return None;
+        }
+        let eq_on_media = packet[10] == 0x01;
+        let eq_on_phone = packet[11] == 0x01;
+        let mut bands = [0.0f32; HEADPHONE_ACCOMMODATION_BANDS];
+        for (i, slot) in bands.iter_mut().enumerate() {
+            let start = 12 + i * 4;
+            let bytes: [u8; 4] = packet.get(start..start + 4)?.try_into().ok()?;
+            let val = f32::from_le_bytes(bytes);
+            if !val.is_finite() {
+                return None;
+            }
+            *slot = val;
+        }
+        Some(Self {
+            eq_on_media,
+            eq_on_phone,
+            bands,
+        })
+    }
+
+    /// Encodes a full 140-byte AACP `0x53` packet (including the 4-byte header).
+    pub fn to_packet(&self) -> [u8; HEADPHONE_ACCOMMODATION_PACKET_LEN] {
+        let mut pkt = [0u8; HEADPHONE_ACCOMMODATION_PACKET_LEN];
+        pkt[..12].copy_from_slice(&[
+            0x04,
+            0x00,
+            0x04,
+            0x00,
+            0x53,
+            0x00,
+            0x84,
+            0x00,
+            0x02,
+            0x02,
+            if self.eq_on_media { 0x01 } else { 0x02 },
+            if self.eq_on_phone { 0x01 } else { 0x02 },
+        ]);
+        for block in 0..4 {
+            let block_offset = 12 + block * HEADPHONE_ACCOMMODATION_BANDS * 4;
+            for (i, &band) in self.bands.iter().enumerate() {
+                let start = block_offset + i * 4;
+                let safe_band = if band.is_finite() { band } else { 0.0 };
+                pkt[start..start + 4].copy_from_slice(&safe_band.to_le_bytes());
+            }
+        }
+        pkt
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AACPEvent {
     BatteryInfo(Vec<BatteryInfo>),
@@ -313,7 +463,10 @@ pub enum AACPEvent {
     ProximityKeys(Vec<(u8, Vec<u8>)>),
     AudioSource(AudioSource),
     ConnectedDevices(Vec<ConnectedDevice>, Vec<ConnectedDevice>),
-    OwnershipToFalseRequest,
+    OwnershipToFalseRequest { reason_reverse_tapped: bool },
+    ShowNearbyUI,
+    CustomEq(CustomEq),
+    HeadphoneAccommodation(HeadphoneAccommodation),
     StemPress(StemPressType, StemPressBudType),
     InformationUpdated,
 }
@@ -399,5 +552,54 @@ mod tests {
         truncated.push(10);
         truncated.extend_from_slice(&[0x01, 0x02]);
         assert!(parse_microphone_stream_packet(&truncated).is_empty());
+    }
+
+    #[test]
+    fn custom_eq_round_trip_and_bounds() {
+        let eq = CustomEq::new_clamped(true, 25, 140, 80);
+        assert_eq!(eq.mid, 100);
+        assert_eq!(eq.state_byte(), 0x02);
+
+        let payload = eq.to_packet_payload();
+        let mut full = vec![0x04, 0x00, 0x04, 0x00];
+        full.extend_from_slice(&payload);
+        assert_eq!(CustomEq::from_packet(&full), Some(eq));
+
+        let disabled = CustomEq::default();
+        assert_eq!(disabled.state_byte(), 0x01);
+        assert_eq!(disabled.low, 50);
+
+        // Wrong opcode or truncated packet
+        assert_eq!(CustomEq::from_packet(&full[..12]), None);
+        let mut wrong_op = full;
+        wrong_op[4] = 0x64;
+        assert_eq!(CustomEq::from_packet(&wrong_op), None);
+    }
+
+    #[test]
+    fn headphone_accommodation_round_trip_uses_consistent_media_phone_order() {
+        let ha = HeadphoneAccommodation {
+            eq_on_media: true,
+            eq_on_phone: false,
+            bands: [-6.0, -3.5, 0.0, 1.5, 3.0, 4.5, 2.0, -1.0],
+        };
+        let pkt = ha.to_packet();
+        assert_eq!(pkt.len(), HEADPHONE_ACCOMMODATION_PACKET_LEN);
+        assert_eq!(pkt[4], 0x53);
+        assert_eq!(pkt[6], 0x84);
+        assert_eq!(pkt[10], 0x01); // media
+        assert_eq!(pkt[11], 0x02); // phone
+
+        let parsed = HeadphoneAccommodation::from_packet(&pkt).expect("valid 0x53 packet");
+        assert_eq!(parsed, ha);
+
+        // Reject wrong length, wrong id, and non-finite floats
+        assert_eq!(HeadphoneAccommodation::from_packet(&pkt[..100]), None);
+        let mut bad_id = pkt;
+        bad_id[6] = 0x85;
+        assert_eq!(HeadphoneAccommodation::from_packet(&bad_id), None);
+        let mut bad_float = pkt;
+        bad_float[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(HeadphoneAccommodation::from_packet(&bad_float), None);
     }
 }

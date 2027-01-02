@@ -24,7 +24,9 @@ pub struct MyTray {
     pub allow_off_option: Option<u8>,
     pub text_mode: bool,
     pub mic_stream_enabled: bool,
+    pub other_device_took_over: bool,
     pub mic_toggle_tx: Option<UnboundedSender<bool>>,
+    pub move_back_tx: Option<UnboundedSender<()>>,
     pub command_tx: Option<UnboundedSender<(ControlCommandIdentifiers, Vec<u8>)>>,
     pub ui_tx: Option<UnboundedSender<BluetoothUIMessage>>,
 }
@@ -47,7 +49,9 @@ impl MyTray {
         self.listening_mode = None;
         self.allow_off_option = None;
         self.mic_stream_enabled = false;
+        self.other_device_took_over = false;
         self.mic_toggle_tx = None;
+        self.move_back_tx = None;
         self.command_tx = None;
     }
 }
@@ -167,7 +171,7 @@ impl ksni::Tray for MyTray {
             StandardItem {
                 label: "Open Window".into(),
                 icon_name: "window-new".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _token| {
                     if let Some(tx) = &this.ui_tx
                         && let Err(e) = tx.send(BluetoothUIMessage::OpenWindow)
                     {
@@ -178,6 +182,26 @@ impl ksni::Tray for MyTray {
             }
             .into(),
         ];
+
+        if self.connected && self.other_device_took_over && self.move_back_tx.is_some() {
+            items.push(
+                StandardItem {
+                    label: "Move back to this PC".into(),
+                    icon_name: "audio-headphones".into(),
+                    activate: Box::new(|this: &mut Self, _token| {
+                        if let Some(tx) = &this.move_back_tx {
+                            if let Err(e) = tx.send(()) {
+                                log::warn!("Tray failed to send move-back request: {}", e);
+                            } else {
+                                this.other_device_took_over = false;
+                            }
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
 
         if self.connected && self.supports_listening_mode {
             let allow_off = self.allow_off_option == Some(0x01);
@@ -193,7 +217,7 @@ impl ksni::Tray for MyTray {
             items.push(
                 RadioGroup {
                     selected,
-                    select: Box::new(move |this: &mut Self, current| {
+                    select: Box::new(move |this: &mut Self, current, _token| {
                         if let Some(tx) = &this.command_tx {
                             let Some(&(_, value)) = options.get(current) else {
                                 log::warn!(
@@ -231,7 +255,7 @@ impl ksni::Tray for MyTray {
                     label: "Conversation Awareness".into(),
                     checked: self.conversation_detect_enabled.unwrap_or(false),
                     enabled: self.conversation_detect_enabled.is_some(),
-                    activate: Box::new(|this: &mut Self| {
+                    activate: Box::new(|this: &mut Self, _token| {
                         if let Some(tx) = &this.command_tx
                             && let Some(is_enabled) = this.conversation_detect_enabled
                         {
@@ -266,7 +290,7 @@ impl ksni::Tray for MyTray {
                     label: "High-Quality Mic (AAC-ELD)".into(),
                     checked: self.mic_stream_enabled,
                     enabled: true,
-                    activate: Box::new(|this: &mut Self| {
+                    activate: Box::new(|this: &mut Self, _token| {
                         if let Some(tx) = &this.mic_toggle_tx {
                             let new_state = !this.mic_stream_enabled;
                             match tx.send(new_state) {
@@ -290,7 +314,7 @@ impl ksni::Tray for MyTray {
             StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _token| {
                     if let Some(tx) = &this.ui_tx {
                         if let Err(e) = tx.send(BluetoothUIMessage::Quit) {
                             log::warn!("Tray failed to send Quit: {}", e);

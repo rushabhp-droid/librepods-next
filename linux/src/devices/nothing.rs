@@ -32,11 +32,13 @@ impl NothingDevice {
             .register_listener(ATTHandles::NothingEverythingRead, tx)
             .await;
 
-        let devices = load_devices_map();
         let device_key = mac_address.to_string();
-        let information = if let Some(device_data) = devices.get(&device_key) {
-            let info = device_data.information.clone();
-            if let Some(DeviceInformation::Nothing(ref nothing_info)) = info {
+        let key_for_load = device_key.clone();
+        let information = tokio::task::spawn_blocking(move || {
+            let devices = load_devices_map();
+            if let Some(device_data) = devices.get(&key_for_load)
+                && let Some(DeviceInformation::Nothing(ref nothing_info)) = device_data.information
+            {
                 nothing_info.clone()
             } else {
                 NothingInformation {
@@ -44,12 +46,12 @@ impl NothingDevice {
                     firmware_version: String::new(),
                 }
             }
-        } else {
-            NothingInformation {
-                serial_number: String::new(),
-                firmware_version: String::new(),
-            }
-        };
+        })
+        .await
+        .unwrap_or(NothingInformation {
+            serial_number: String::new(),
+            firmware_version: String::new(),
+        });
 
         // Request version information
         att_manager
@@ -90,21 +92,7 @@ impl NothingDevice {
                         mac_address, firmware_version
                     );
                     information_l.firmware_version = firmware_version;
-                    let mut new_devices = load_devices_map();
-                    let existing = new_devices.get(&device_key);
-                    new_devices.insert(
-                        device_key.clone(),
-                        DeviceData {
-                            name: existing
-                                .map(|d| d.name.clone())
-                                .unwrap_or_else(|| "Nothing Device".to_string()),
-                            type_: existing
-                                .map(|d| d.type_.clone())
-                                .unwrap_or(DeviceType::Nothing),
-                            information: Some(DeviceInformation::Nothing(information_l.clone())),
-                        },
-                    );
-                    save_devices_map(&new_devices);
+                    save_nothing_info_async(device_key.clone(), information_l.clone()).await;
                 } else if data.starts_with(&[0x55, 0x20, 0x01, 0x06, 0x40]) {
                     let Some(body) = data.get(8..) else {
                         debug!(
@@ -131,23 +119,7 @@ impl NothingDevice {
                             mac_address, serial_number
                         );
                         information_l.serial_number = serial_number;
-                        let mut new_devices = load_devices_map();
-                        let existing = new_devices.get(&device_key);
-                        new_devices.insert(
-                            device_key.clone(),
-                            DeviceData {
-                                name: existing
-                                    .map(|d| d.name.clone())
-                                    .unwrap_or_else(|| "Nothing Device".to_string()),
-                                type_: existing
-                                    .map(|d| d.type_.clone())
-                                    .unwrap_or(DeviceType::Nothing),
-                                information: Some(DeviceInformation::Nothing(
-                                    information_l.clone(),
-                                )),
-                            },
-                        );
-                        save_devices_map(&new_devices);
+                        save_nothing_info_async(device_key.clone(), information_l.clone()).await;
                     } else {
                         debug!(
                             "Serial number format unexpected from Nothing device {}: {:?}",
@@ -168,5 +140,29 @@ impl NothingDevice {
             information,
             tasks,
         })
+    }
+}
+
+async fn save_nothing_info_async(device_key: String, info: NothingInformation) {
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        let mut new_devices = load_devices_map();
+        let existing = new_devices.get(&device_key);
+        new_devices.insert(
+            device_key,
+            DeviceData {
+                name: existing
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "Nothing Device".to_string()),
+                type_: existing
+                    .map(|d| d.type_.clone())
+                    .unwrap_or(DeviceType::Nothing),
+                information: Some(DeviceInformation::Nothing(info)),
+            },
+        );
+        save_devices_map(&new_devices);
+    })
+    .await
+    {
+        log::error!("Failed to persist Nothing device info: {}", e);
     }
 }

@@ -8,18 +8,24 @@ use librepods_core::models::{
     AirPodsCapabilities, AirPodsNoiseControlMode, AirPodsState, CallControlMode, ClickHoldAction,
     DeviceData, DeviceInformation, IntervalSpeed, MicMode, VolumeSwipeSpeed, airpods_model_name,
 };
-use librepods_core::protocol_types::ControlCommandIdentifiers;
+use librepods_core::protocol_types::{ControlCommandIdentifiers, CustomEq, HeadphoneAccommodation};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub type SendCmdFn = Rc<dyn Fn(String, ControlCommandIdentifiers, Vec<u8>)>;
 pub type SendDebouncedFn = Rc<dyn Fn(String, ControlCommandIdentifiers, Vec<u8>)>;
+pub type SendCustomEqFn = Rc<dyn Fn(String, CustomEq)>;
+pub type SendHeadphoneAccFn = Rc<dyn Fn(String, HeadphoneAccommodation)>;
+pub type MoveBackFn = Rc<dyn Fn(String)>;
 pub type RenameFn = Rc<dyn Fn(String, String)>;
 pub type RemoveFn = Rc<dyn Fn(String)>;
 
 pub struct AirPodsCallbacks {
     pub on_send: SendCmdFn,
     pub on_debounced: SendDebouncedFn,
+    pub on_custom_eq: SendCustomEqFn,
+    pub on_headphone_accommodation: SendHeadphoneAccFn,
+    pub on_move_back: MoveBackFn,
     pub on_rename: RenameFn,
     pub on_remove: RemoveFn,
 }
@@ -32,6 +38,7 @@ pub struct AirPodsView {
     stack: adw::ViewStack,
     page_audio: adw::ViewStackPage,
     page_access: adw::ViewStackPage,
+    takeover_banner: adw::Banner,
     name_label: gtk::Label,
     subtitle_label: gtk::Label,
     battery_box: gtk::Box,
@@ -42,6 +49,13 @@ pub struct AirPodsView {
     pv_row: adw::SwitchRow,
     allow_off_row: adw::SwitchRow,
     adaptive_slider: SliderRow,
+    custom_eq_row: adw::SwitchRow,
+    eq_low_slider: SliderRow,
+    eq_mid_slider: SliderRow,
+    eq_high_slider: SliderRow,
+    ha_media_row: adw::SwitchRow,
+    ha_phone_row: adw::SwitchRow,
+    ha_band_controls: Vec<(gtk::Scale, gtk::Label)>,
     hold_group: adw::PreferencesGroup,
     left_hold_selector: LinkedSelector<ClickHoldAction>,
     right_hold_selector: LinkedSelector<ClickHoldAction>,
@@ -88,6 +102,9 @@ impl AirPodsView {
         let AirPodsCallbacks {
             on_send,
             on_debounced,
+            on_custom_eq,
+            on_headphone_accommodation,
+            on_move_back,
             on_rename,
             on_remove,
         } = callbacks;
@@ -152,6 +169,17 @@ impl AirPodsView {
         hero.append(&hero_top);
         hero.append(&battery_box);
         hero_wrap.append(&hero);
+
+        let takeover_banner = adw::Banner::builder()
+            .title(takeover_banner_title(initial))
+            .button_label("Move back")
+            .revealed(initial.other_device_took_over)
+            .build();
+        let mac_mb = mac.clone();
+        let on_move_back_cb = on_move_back.clone();
+        takeover_banner.connect_button_clicked(move |_| {
+            on_move_back_cb(mac_mb.clone());
+        });
 
         // ViewStack + ViewSwitcher (Option A tabbed categories)
         let stack = adw::ViewStack::new();
@@ -290,6 +318,264 @@ impl AirPodsView {
         audio_page.append(&audio_toggles_group);
         let page_audio = stack.add_titled(&wrap_page(&audio_page), Some("audio"), "Audio");
         page_audio.set_icon_name(Some("audio-volume-high-symbolic"));
+
+        // ── Tab 2: EQ (Custom EQ 0x63 + Headphone Accommodations 0x53) ──
+        let eq_page = gtk::Box::new(gtk::Orientation::Vertical, 18);
+
+        let custom_eq_group = adw::PreferencesGroup::builder()
+            .title("Custom Equalizer")
+            .description("Three-band AirPods equalizer (requires firmware support).")
+            .build();
+        let reset_eq_btn = gtk::Button::with_label("Reset Flat");
+        reset_eq_btn.add_css_class("flat");
+        reset_eq_btn.set_valign(gtk::Align::Center);
+        custom_eq_group.set_header_suffix(Some(&reset_eq_btn));
+
+        let custom_eq_row = switch_row(
+            "Enable Custom EQ",
+            Some("Apply custom low, mid, and high frequency balance."),
+            initial.custom_eq.enabled,
+            syncing.clone(),
+            {
+                let mac_eq = mac.clone();
+                let on_eq = on_custom_eq.clone();
+                let state_eq = state.clone();
+                move |enabled| {
+                    let eq = {
+                        let mut st = state_eq.borrow_mut();
+                        st.custom_eq.enabled = enabled;
+                        st.custom_eq
+                    };
+                    on_eq(mac_eq.clone(), eq);
+                }
+            },
+        );
+        custom_eq_group.add(&custom_eq_row);
+
+        let make_eq_slider = |title: &str,
+                              subtitle: &str,
+                              init_val: u8,
+                              setter: fn(&mut CustomEq, u8)|
+         -> SliderRow {
+            let mac_b = mac.clone();
+            let on_b = on_custom_eq.clone();
+            let state_b = state.clone();
+            let syncing_b = syncing.clone();
+            SliderRow::new(title, subtitle, init_val, "Cut", "Boost", move |val| {
+                if syncing_b.get() {
+                    return;
+                }
+                let eq = {
+                    let mut st = state_b.borrow_mut();
+                    setter(&mut st.custom_eq, val);
+                    st.custom_eq
+                };
+                on_b(mac_b.clone(), eq);
+            })
+        };
+
+        let eq_low_slider = make_eq_slider(
+            "Low (Bass)",
+            "Adjust low-frequency response.",
+            initial.custom_eq.low,
+            |eq, v| eq.low = v,
+        );
+        let eq_mid_slider = make_eq_slider(
+            "Mid (Vocals)",
+            "Adjust mid-frequency response.",
+            initial.custom_eq.mid,
+            |eq, v| eq.mid = v,
+        );
+        let eq_high_slider = make_eq_slider(
+            "High (Treble)",
+            "Adjust high-frequency response.",
+            initial.custom_eq.high,
+            |eq, v| eq.high = v,
+        );
+        for slider in [&eq_low_slider, &eq_mid_slider, &eq_high_slider] {
+            let pref_row = adw::PreferencesRow::builder()
+                .activatable(false)
+                .focusable(false)
+                .child(&slider.row)
+                .build();
+            custom_eq_group.add(&pref_row);
+        }
+
+        {
+            let mac_r = mac.clone();
+            let on_r = on_custom_eq.clone();
+            let state_r = state.clone();
+            let syncing_r = syncing.clone();
+            let low_scale = eq_low_slider.scale.downgrade();
+            let mid_scale = eq_mid_slider.scale.downgrade();
+            let high_scale = eq_high_slider.scale.downgrade();
+            reset_eq_btn.connect_clicked(move |_| {
+                let eq = {
+                    let mut st = state_r.borrow_mut();
+                    st.custom_eq.low = 50;
+                    st.custom_eq.mid = 50;
+                    st.custom_eq.high = 50;
+                    st.custom_eq
+                };
+                syncing_r.set(true);
+                if let Some(s) = low_scale.upgrade() {
+                    s.set_value(50.0);
+                }
+                if let Some(s) = mid_scale.upgrade() {
+                    s.set_value(50.0);
+                }
+                if let Some(s) = high_scale.upgrade() {
+                    s.set_value(50.0);
+                }
+                syncing_r.set(false);
+                on_r(mac_r.clone(), eq);
+            });
+        }
+
+        let ha_group = adw::PreferencesGroup::builder()
+            .title("Headphone Accommodations")
+            .description("Eight-band tuning profile applied on the AirPods.")
+            .build();
+        let reset_ha_btn = gtk::Button::with_label("Reset Flat");
+        reset_ha_btn.add_css_class("flat");
+        reset_ha_btn.set_valign(gtk::Align::Center);
+        ha_group.set_header_suffix(Some(&reset_ha_btn));
+
+        let ha_media_row = switch_row(
+            "Apply to Media",
+            Some("Use the 8-band profile for music and video playback."),
+            initial.headphone_accommodation.eq_on_media,
+            syncing.clone(),
+            {
+                let mac_m = mac.clone();
+                let on_ha = on_headphone_accommodation.clone();
+                let state_ha = state.clone();
+                move |enabled| {
+                    let ha = {
+                        let mut st = state_ha.borrow_mut();
+                        st.headphone_accommodation.eq_on_media = enabled;
+                        st.headphone_accommodation
+                    };
+                    on_ha(mac_m.clone(), ha);
+                }
+            },
+        );
+        let ha_phone_row = switch_row(
+            "Apply to Calls",
+            Some("Use the 8-band profile during phone and voice calls."),
+            initial.headphone_accommodation.eq_on_phone,
+            syncing.clone(),
+            {
+                let mac_p = mac.clone();
+                let on_ha = on_headphone_accommodation.clone();
+                let state_ha = state.clone();
+                move |enabled| {
+                    let ha = {
+                        let mut st = state_ha.borrow_mut();
+                        st.headphone_accommodation.eq_on_phone = enabled;
+                        st.headphone_accommodation
+                    };
+                    on_ha(mac_p.clone(), ha);
+                }
+            },
+        );
+        ha_group.add(&ha_media_row);
+        ha_group.add(&ha_phone_row);
+
+        let ha_bands_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        ha_bands_box.set_margin_top(6);
+        ha_bands_box.set_margin_bottom(6);
+        let mut ha_band_controls = Vec::with_capacity(initial.headphone_accommodation.bands.len());
+        for (idx, &val) in initial.headphone_accommodation.bands.iter().enumerate() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            row.set_margin_top(6);
+            row.set_margin_bottom(6);
+            row.set_margin_start(16);
+            row.set_margin_end(16);
+
+            let lbl = gtk::Label::new(Some(&format!("Band {}", idx + 1)));
+            lbl.set_width_chars(7);
+            lbl.set_halign(gtk::Align::Start);
+
+            let clamped = f64::from(val).clamp(-12.0, 12.0);
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, -12.0, 12.0, 0.5);
+            scale.set_value(clamped);
+            scale.set_draw_value(false);
+            scale.set_hexpand(true);
+            scale.add_mark(0.0, gtk::PositionType::Bottom, None);
+
+            let db_lbl = gtk::Label::new(Some(&format_db(val)));
+            db_lbl.add_css_class("mono-value");
+            db_lbl.set_width_chars(8);
+            db_lbl.set_halign(gtk::Align::End);
+
+            let syncing_b = syncing.clone();
+            let state_b = state.clone();
+            let on_ha_b = on_headphone_accommodation.clone();
+            let mac_b = mac.clone();
+            let db_weak = db_lbl.downgrade();
+            scale.connect_value_changed(move |s| {
+                let v = s.value() as f32;
+                if let Some(l) = db_weak.upgrade() {
+                    l.set_text(&format_db(v));
+                }
+                if syncing_b.get() {
+                    return;
+                }
+                let ha = {
+                    let mut st = state_b.borrow_mut();
+                    st.headphone_accommodation.bands[idx] = v;
+                    st.headphone_accommodation
+                };
+                on_ha_b(mac_b.clone(), ha);
+            });
+
+            row.append(&lbl);
+            row.append(&scale);
+            row.append(&db_lbl);
+            ha_bands_box.append(&row);
+            ha_band_controls.push((scale, db_lbl));
+        }
+        let ha_bands_row = adw::PreferencesRow::builder()
+            .activatable(false)
+            .focusable(false)
+            .child(&ha_bands_box)
+            .build();
+        ha_group.add(&ha_bands_row);
+
+        {
+            let mac_r = mac.clone();
+            let on_r = on_headphone_accommodation.clone();
+            let state_r = state.clone();
+            let syncing_r = syncing.clone();
+            let weak_controls: Vec<_> = ha_band_controls
+                .iter()
+                .map(|(s, l)| (s.downgrade(), l.downgrade()))
+                .collect();
+            reset_ha_btn.connect_clicked(move |_| {
+                let ha = {
+                    let mut st = state_r.borrow_mut();
+                    st.headphone_accommodation.bands = [0.0; 8];
+                    st.headphone_accommodation
+                };
+                syncing_r.set(true);
+                for (sw, lw) in &weak_controls {
+                    if let Some(s) = sw.upgrade() {
+                        s.set_value(0.0);
+                    }
+                    if let Some(l) = lw.upgrade() {
+                        l.set_text(&format_db(0.0));
+                    }
+                }
+                syncing_r.set(false);
+                on_r(mac_r.clone(), ha);
+            });
+        }
+
+        eq_page.append(&custom_eq_group);
+        eq_page.append(&ha_group);
+        let page_eq = stack.add_titled(&wrap_page(&eq_page), Some("eq"), "EQ");
+        page_eq.set_icon_name(Some("multimedia-volume-control-symbolic"));
 
         // ── Tab 2: Controls ─────────────────────────────────────────
         let controls_page = gtk::Box::new(gtk::Orientation::Vertical, 18);
@@ -710,6 +996,7 @@ impl AirPodsView {
         let page_info = stack.add_titled(&wrap_page(&info_page), Some("info"), "Device Info");
         page_info.set_icon_name(Some("dialog-information-symbolic"));
 
+        root.append(&takeover_banner);
         root.append(&hero_wrap);
         root.append(&switcher);
         root.append(&sep);
@@ -723,6 +1010,7 @@ impl AirPodsView {
             stack,
             page_audio,
             page_access,
+            takeover_banner,
             name_label,
             subtitle_label,
             battery_box,
@@ -733,6 +1021,13 @@ impl AirPodsView {
             pv_row,
             allow_off_row,
             adaptive_slider,
+            custom_eq_row,
+            eq_low_slider,
+            eq_mid_slider,
+            eq_high_slider,
+            ha_media_row,
+            ha_phone_row,
+            ha_band_controls,
             hold_group,
             left_hold_selector,
             right_hold_selector,
@@ -838,6 +1133,9 @@ impl AirPodsView {
         } else {
             &next.device_name
         });
+        self.takeover_banner.set_title(&takeover_banner_title(next));
+        self.takeover_banner
+            .set_revealed(next.other_device_took_over);
         battery_strip_update(&self.battery_box, &next.battery);
         self.listening_selector
             .set_visible_options(next.available_listening_modes());
@@ -851,6 +1149,23 @@ impl AirPodsView {
             c.adaptive_audio && next.noise_control_mode == AirPodsNoiseControlMode::Adaptive,
         );
         self.adaptive_slider.set_value(next.adaptive_ui_level());
+
+        self.custom_eq_row.set_active(next.custom_eq.enabled);
+        self.eq_low_slider.set_value(next.custom_eq.low);
+        self.eq_mid_slider.set_value(next.custom_eq.mid);
+        self.eq_high_slider.set_value(next.custom_eq.high);
+        self.ha_media_row
+            .set_active(next.headphone_accommodation.eq_on_media);
+        self.ha_phone_row
+            .set_active(next.headphone_accommodation.eq_on_phone);
+        for ((scale, db_lbl), &val) in self
+            .ha_band_controls
+            .iter()
+            .zip(next.headphone_accommodation.bands.iter())
+        {
+            scale.set_value(f64::from(val).clamp(-12.0, 12.0));
+            db_lbl.set_text(&format_db(val));
+        }
 
         self.left_hold_selector.set_selected(next.click_hold_left);
         self.right_hold_selector.set_selected(next.click_hold_right);
@@ -922,5 +1237,26 @@ fn fallback(s: &str) -> String {
         "—".to_string()
     } else {
         s.to_string()
+    }
+}
+
+fn format_db(val: f32) -> String {
+    if val > 0.0 {
+        format!("+{val:.1} dB")
+    } else {
+        format!("{val:.1} dB")
+    }
+}
+
+fn takeover_banner_title(state: &AirPodsState) -> String {
+    let peer = state
+        .takeover_peer_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("another device");
+    if state.disconnected_because_reversed {
+        format!("Audio switched back to {peer}")
+    } else {
+        format!("Audio moved to {peer}")
     }
 }

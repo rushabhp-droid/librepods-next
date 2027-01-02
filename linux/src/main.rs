@@ -99,44 +99,45 @@ fn main() {
             log::error!("Backend error: {}", e);
         }
     } else {
-        let device_managers_clone = device_managers.clone();
-        let stem_control_clone = stem_control.clone();
-        let initial_settings = app_settings.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("Failed to build Tokio runtime");
-            let _ = handle_tx.send(rt.handle().clone());
-            if let Err(e) = rt.block_on(async_main(
-                false,
-                ui_tx,
-                device_managers_clone,
-                initial_settings,
-                stem_control_clone,
-                Some(tray_tx),
-            )) {
-                log::error!("Backend error: {}", e);
-                // Keep the Tokio runtime alive so the tray and UI handle remain functional.
-                rt.block_on(std::future::pending::<()>());
+        librepods_ui::window::start_ui(args.start_minimized, move || {
+            let device_managers_clone = device_managers.clone();
+            let stem_control_clone = stem_control.clone();
+            let initial_settings = app_settings.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("Failed to build Tokio runtime");
+                let _ = handle_tx.send(rt.handle().clone());
+                if let Err(e) = rt.block_on(async_main(
+                    false,
+                    ui_tx,
+                    device_managers_clone,
+                    initial_settings,
+                    stem_control_clone,
+                    Some(tray_tx),
+                )) {
+                    log::error!("Backend error: {}", e);
+                    // Keep the Tokio runtime alive so the tray and UI handle remain functional.
+                    rt.block_on(std::future::pending::<()>());
+                }
+            });
+
+            let tokio_handle = handle_rx
+                .blocking_recv()
+                .expect("Backend Tokio runtime handle unavailable");
+            let tray_handle = tray_rx.blocking_recv().ok().flatten();
+
+            librepods_ui::window::UiBackend {
+                ui_rx,
+                device_managers,
+                app_settings,
+                stem_control,
+                tray_handle,
+                tokio_handle,
             }
         });
-
-        let tokio_handle = handle_rx
-            .blocking_recv()
-            .expect("Backend Tokio runtime handle unavailable");
-        let tray_handle = tray_rx.blocking_recv().ok().flatten();
-
-        librepods_ui::window::start_ui(
-            ui_rx,
-            args.start_minimized,
-            device_managers,
-            app_settings,
-            stem_control,
-            tray_handle,
-            tokio_handle,
-        );
     }
 }
 
@@ -194,7 +195,9 @@ async fn async_main(
             allow_off_option: None,
             text_mode: app_settings.tray_text_mode,
             mic_stream_enabled: false,
+            other_device_took_over: false,
             mic_toggle_tx: None,
+            move_back_tx: None,
             command_tx: None,
             ui_tx: Some(ui_tx.clone()),
         };
@@ -434,14 +437,26 @@ async fn async_main(
                                 return;
                             }
                             let removed = managers.remove(&addr_rm);
+                            if managers.is_empty() {
+                                managers.shrink_to_fit();
+                            }
                             drop(managers);
                             let has_active_airpods = {
                                 let mut ap = active_airpods_rm.write().await;
                                 ap.remove(&addr_rm);
+                                if ap.is_empty() {
+                                    ap.shrink_to_fit();
+                                }
                                 !ap.is_empty()
                             };
                             let _ = le_pause_tx_rm.send(has_active_airpods);
-                            active_nothing_rm.write().await.remove(&addr_rm);
+                            {
+                                let mut nothing = active_nothing_rm.write().await;
+                                nothing.remove(&addr_rm);
+                                if nothing.is_empty() {
+                                    nothing.shrink_to_fit();
+                                }
+                            }
                             if let Some(dm) = removed {
                                 if let Some(aacp) = dm.aacp() {
                                     aacp.disconnect().await;
@@ -578,7 +593,7 @@ async fn async_main(
 
                 info!("Listening for Bluetooth connections via D-Bus...");
                 loop {
-                    conn.process(std::time::Duration::from_secs(5))?;
+                    conn.process(std::time::Duration::from_secs(60))?;
                 }
             })();
 

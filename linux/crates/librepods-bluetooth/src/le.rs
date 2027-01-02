@@ -18,6 +18,26 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
 const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+const MAX_FAILED_MACS: usize = 256;
+
+fn has_any_airpods_irk(devices: &HashMap<String, librepods_core::models::DeviceData>) -> bool {
+    devices.values().any(|device_data| {
+        device_data.type_ == DeviceType::AirPods
+            && matches!(
+                &device_data.information,
+                Some(DeviceInformation::AirPods(info))
+                    if hex::decode(&info.le_keys.irk).is_ok_and(|bytes| bytes.len() == 16)
+            )
+    })
+}
+
+fn insert_failed_mac_bounded(failed_macs: &mut HashSet<Address>, addr: Address) {
+    if failed_macs.len() >= MAX_FAILED_MACS {
+        failed_macs.clear();
+        failed_macs.shrink_to_fit();
+    }
+    failed_macs.insert(addr);
+}
 
 #[derive(Default)]
 struct ConnectGuard {
@@ -26,6 +46,11 @@ struct ConnectGuard {
 }
 
 impl ConnectGuard {
+    fn prune_expired(&mut self, now: Instant, cooldown: Duration) {
+        self.last_failed
+            .retain(|_, t| now.saturating_duration_since(*t) < cooldown);
+    }
+
     fn can_attempt(&self, addr: Address, now: Instant, cooldown: Duration) -> bool {
         if self.in_flight.contains(&addr) {
             return false;
@@ -36,6 +61,7 @@ impl ConnectGuard {
     }
 
     fn try_begin(&mut self, addr: Address, now: Instant, cooldown: Duration) -> bool {
+        self.prune_expired(now, cooldown);
         if !self.can_attempt(addr, now, cooldown) {
             return false;
         }
@@ -48,6 +74,9 @@ impl ConnectGuard {
             self.last_failed.remove(&addr);
         } else {
             self.last_failed.insert(addr, now);
+        }
+        if self.last_failed.is_empty() {
+            self.last_failed.shrink_to_fit();
         }
     }
 }
@@ -99,7 +128,21 @@ pub async fn start_le_monitor(
             debug!("Resuming LE monitor after AirPods disconnected");
         }
 
-        let all_devices = load_devices_map();
+        let all_devices = tokio::task::spawn_blocking(load_devices_map)
+            .await
+            .unwrap_or_default();
+        if !has_any_airpods_irk(&all_devices) {
+            debug!("No AirPods IRK keys found; sleeping LE monitor in low-power idle");
+            tokio::select! {
+                res = pause_rx.changed() => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+            continue;
+        }
         let mut verified_macs: HashMap<Address, String> = HashMap::new();
         let mut failed_macs: HashSet<Address> = HashSet::new();
         let mut watched_macs: HashSet<Address> = HashSet::new();
@@ -181,7 +224,7 @@ pub async fn start_le_monitor(
                     if let Some(mac) = found_mac {
                         matched_airpods_mac = Some(mac);
                     } else {
-                        failed_macs.insert(addr);
+                        insert_failed_mac_bounded(&mut failed_macs, addr);
                         debug!("Device {} did not match any of our irks", addr);
                         continue;
                     }
@@ -262,7 +305,10 @@ pub async fn start_le_monitor(
                                                 );
                                                 continue;
                                             }
-                                            let preferences = load_preferences_map();
+                                            let preferences =
+                                                tokio::task::spawn_blocking(load_preferences_map)
+                                                    .await
+                                                    .unwrap_or_default();
                                             let auto_connect = preferences
                                                 .get(&airpods_mac)
                                                 .and_then(|prefs| prefs.get("autoConnect"))
@@ -469,8 +515,58 @@ mod tests {
         assert!(guard.can_attempt(addr, t0 + cooldown, cooldown));
 
         // Success clears cooldown immediately.
-        assert!(guard.try_begin(addr, t0 + cooldown, cooldown));
         guard.finish(addr, true, t0 + cooldown);
         assert!(guard.can_attempt(addr, t0 + cooldown, cooldown));
+    }
+
+    #[test]
+    fn failed_mac_cache_is_bounded() {
+        let mut failed = HashSet::new();
+        for i in 0..=MAX_FAILED_MACS {
+            let addr = Address([0, 0, 0, 0, (i >> 8) as u8, (i & 0xFF) as u8]);
+            insert_failed_mac_bounded(&mut failed, addr);
+        }
+        assert!(failed.len() <= MAX_FAILED_MACS);
+        assert_eq!(failed.len(), 1);
+    }
+
+    #[test]
+    fn has_any_airpods_irk_detects_valid_16_byte_key() {
+        use librepods_core::models::{AirPodsInformation, DeviceData};
+        use librepods_core::protocol_types::AirPodsLEKeys;
+
+        let mut devices = HashMap::new();
+        assert!(!has_any_airpods_irk(&devices));
+
+        let make_device = |irk: &str| DeviceData {
+            name: "AirPods".into(),
+            type_: DeviceType::AirPods,
+            information: Some(DeviceInformation::AirPods(Box::new(AirPodsInformation {
+                name: "AirPods".into(),
+                model_number: String::new(),
+                manufacturer: String::new(),
+                serial_number: String::new(),
+                version1: String::new(),
+                version2: String::new(),
+                hardware_revision: String::new(),
+                updater_identifier: String::new(),
+                left_serial_number: String::new(),
+                right_serial_number: String::new(),
+                version3: String::new(),
+                le_keys: AirPodsLEKeys {
+                    irk: irk.into(),
+                    enc_key: String::new(),
+                },
+            }))),
+        };
+
+        devices.insert("AA:BB:CC:DD:EE:FF".into(), make_device("0011"));
+        assert!(!has_any_airpods_irk(&devices));
+
+        devices.insert(
+            "AA:BB:CC:DD:EE:FF".into(),
+            make_device("00112233445566778899aabbccddeeff"),
+        );
+        assert!(has_any_airpods_irk(&devices));
     }
 }

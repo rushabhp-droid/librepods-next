@@ -1,5 +1,6 @@
 use crate::airpods::{
-    AirPodsCallbacks, AirPodsView, RemoveFn, RenameFn, SendCmdFn, SendDebouncedFn,
+    AirPodsCallbacks, AirPodsView, MoveBackFn, RemoveFn, RenameFn, SendCmdFn, SendCustomEqFn,
+    SendDebouncedFn, SendHeadphoneAccFn,
 };
 use crate::components::{info_row, rail_button, short_device_label, show_toast};
 use crate::messages::BluetoothUIMessage;
@@ -19,9 +20,11 @@ use librepods_core::autostart::{is_autostart_enabled, set_autostart_enabled};
 use librepods_core::models::{
     AirPodsState, DeviceData, DeviceState, DeviceType, NothingAncMode, NothingState,
 };
-use librepods_core::protocol_types::{AACPEvent, ControlCommandIdentifiers, ControlCommandStatus};
+use librepods_core::protocol_types::{
+    AACPEvent, ControlCommandIdentifiers, ControlCommandStatus, CustomEq, HeadphoneAccommodation,
+};
 use librepods_core::settings::{AppSettings, load_devices_map, save_devices_map};
-use log::{debug, error};
+use log::{debug, error, info};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -54,6 +57,8 @@ struct UiState {
     nothing_views: HashMap<String, Rc<NothingView>>,
     active_page: ActivePage,
     debounce_timers: HashMap<(String, ControlCommandIdentifiers), glib::SourceId>,
+    custom_eq_timers: HashMap<String, glib::SourceId>,
+    ha_timers: HashMap<String, glib::SourceId>,
     toast_overlay: adw::ToastOverlay,
     rail_devices_box: gtk::Box,
     rail_settings_holder: gtk::Box,
@@ -75,6 +80,12 @@ impl UiState {
             if let Some(source_id) = self.debounce_timers.remove(&key) {
                 source_id.remove();
             }
+        }
+        if let Some(source_id) = self.custom_eq_timers.remove(mac) {
+            source_id.remove();
+        }
+        if let Some(source_id) = self.ha_timers.remove(mac) {
+            source_id.remove();
         }
     }
 
@@ -137,9 +148,116 @@ impl UiState {
         });
     }
 
+    fn spawn_custom_eq(
+        managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
+        tokio_handle: tokio::runtime::Handle,
+        overlay: adw::ToastOverlay,
+        mac: String,
+        eq: CustomEq,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        tokio_handle.spawn(async move {
+            let res = async {
+                let guard = managers.read().await;
+                let dev = guard
+                    .get(&mac)
+                    .ok_or_else(|| format!("Device {} is not available", mac))?;
+                let aacp = dev
+                    .aacp()
+                    .ok_or_else(|| format!("AACP manager unavailable for {}", mac))?;
+                drop(guard);
+                aacp.send_custom_eq(eq)
+                    .await
+                    .map_err(|e| format!("Failed to update Custom EQ: {}", e))
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Err(err)) = rx.await {
+                error!("{}", err);
+                show_toast(&overlay, &err, 4);
+            }
+        });
+    }
+
+    fn spawn_headphone_accommodation(
+        managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
+        tokio_handle: tokio::runtime::Handle,
+        overlay: adw::ToastOverlay,
+        mac: String,
+        ha: HeadphoneAccommodation,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        tokio_handle.spawn(async move {
+            let res = async {
+                let guard = managers.read().await;
+                let dev = guard
+                    .get(&mac)
+                    .ok_or_else(|| format!("Device {} is not available", mac))?;
+                let aacp = dev
+                    .aacp()
+                    .ok_or_else(|| format!("AACP manager unavailable for {}", mac))?;
+                drop(guard);
+                aacp.send_headphone_accommodation(&ha)
+                    .await
+                    .map_err(|e| format!("Failed to update Headphone Accommodations: {}", e))
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Err(err)) = rx.await {
+                error!("{}", err);
+                show_toast(&overlay, &err, 4);
+            }
+        });
+    }
+
+    fn spawn_move_back(
+        managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
+        tokio_handle: tokio::runtime::Handle,
+        overlay: adw::ToastOverlay,
+        mac: String,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        tokio_handle.spawn(async move {
+            let res = async {
+                let guard = managers.read().await;
+                let dev = guard
+                    .get(&mac)
+                    .ok_or_else(|| format!("Device {} is not available", mac))?;
+                let aacp = dev
+                    .aacp()
+                    .ok_or_else(|| format!("AACP manager unavailable for {}", mac))?;
+                drop(guard);
+                if aacp.request_move_back().await {
+                    Ok(())
+                } else {
+                    Err("Move-back handler unavailable".to_string())
+                }
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Err(err)) = rx.await {
+                error!("{}", err);
+                show_toast(&overlay, &err, 4);
+            }
+        });
+    }
+
     fn select_page(rc_self: &Rc<RefCell<Self>>, page: ActivePage) {
-        let (stack, stack_name, is_saved_device) = {
+        let (stack, stack_name, is_saved_device, old_add_list, add_group) = {
             let mut st = rc_self.borrow_mut();
+            let leaving_add =
+                st.active_page == ActivePage::AddDevice && page != ActivePage::AddDevice;
+            let old_add_list = if leaving_add {
+                st.add_device_list.take()
+            } else {
+                None
+            };
             st.active_page = page.clone();
             let saved =
                 matches!(&page, ActivePage::Device(mac) if st.devices_list.contains_key(mac));
@@ -155,8 +273,17 @@ impl UiState {
                     }
                 }
             };
-            (st.content_stack.clone(), name, saved)
+            (
+                st.content_stack.clone(),
+                name,
+                saved,
+                old_add_list,
+                st.add_device_group.clone(),
+            )
         };
+        if let Some(prev) = old_add_list {
+            add_group.remove(&prev);
+        }
 
         if stack.child_by_name(&stack_name).is_some() {
             stack.set_visible_child_name(&stack_name);
@@ -418,6 +545,94 @@ impl UiState {
                     });
                 });
 
+                let weak_eq = Rc::downgrade(rc_self);
+                let on_custom_eq: SendCustomEqFn = Rc::new(move |m, eq| {
+                    let Some(rc_eq) = weak_eq.upgrade() else {
+                        return;
+                    };
+                    let mut st = rc_eq.borrow_mut();
+                    if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(&m) {
+                        s.custom_eq = eq;
+                    }
+                    if let Some(old_id) = st.custom_eq_timers.remove(&m) {
+                        old_id.remove();
+                    }
+                    let weak_fire = Rc::downgrade(&rc_eq);
+                    let m_fire = m.clone();
+                    let source_id = glib::timeout_add_local_once(
+                        Duration::from_millis(SLIDER_DEBOUNCE_MS),
+                        move || {
+                            let Some(rc_fire) = weak_fire.upgrade() else {
+                                return;
+                            };
+                            let (managers, tokio_h, overlay) = {
+                                let mut st = rc_fire.borrow_mut();
+                                st.custom_eq_timers.remove(&m_fire);
+                                (
+                                    Arc::clone(&st.device_managers),
+                                    st.tokio_handle.clone(),
+                                    st.toast_overlay.clone(),
+                                )
+                            };
+                            Self::spawn_custom_eq(managers, tokio_h, overlay, m_fire, eq);
+                        },
+                    );
+                    st.custom_eq_timers.insert(m, source_id);
+                });
+
+                let weak_ha = Rc::downgrade(rc_self);
+                let on_headphone_accommodation: SendHeadphoneAccFn = Rc::new(move |m, ha| {
+                    let Some(rc_ha) = weak_ha.upgrade() else {
+                        return;
+                    };
+                    let mut st = rc_ha.borrow_mut();
+                    if let Some(DeviceState::AirPods(s)) = st.device_states.get_mut(&m) {
+                        s.headphone_accommodation = ha;
+                    }
+                    if let Some(old_id) = st.ha_timers.remove(&m) {
+                        old_id.remove();
+                    }
+                    let weak_fire = Rc::downgrade(&rc_ha);
+                    let m_fire = m.clone();
+                    let source_id = glib::timeout_add_local_once(
+                        Duration::from_millis(SLIDER_DEBOUNCE_MS),
+                        move || {
+                            let Some(rc_fire) = weak_fire.upgrade() else {
+                                return;
+                            };
+                            let (managers, tokio_h, overlay) = {
+                                let mut st = rc_fire.borrow_mut();
+                                st.ha_timers.remove(&m_fire);
+                                (
+                                    Arc::clone(&st.device_managers),
+                                    st.tokio_handle.clone(),
+                                    st.toast_overlay.clone(),
+                                )
+                            };
+                            Self::spawn_headphone_accommodation(
+                                managers, tokio_h, overlay, m_fire, ha,
+                            );
+                        },
+                    );
+                    st.ha_timers.insert(m, source_id);
+                });
+
+                let weak_mb = Rc::downgrade(rc_self);
+                let on_move_back: MoveBackFn = Rc::new(move |m| {
+                    let Some(rc_mb) = weak_mb.upgrade() else {
+                        return;
+                    };
+                    let (managers, tokio_h, overlay) = {
+                        let st = rc_mb.borrow();
+                        (
+                            Arc::clone(&st.device_managers),
+                            st.tokio_handle.clone(),
+                            st.toast_overlay.clone(),
+                        )
+                    };
+                    Self::spawn_move_back(managers, tokio_h, overlay, m);
+                });
+
                 let view = Rc::new(AirPodsView::new(
                     mac.to_string(),
                     data_opt.as_ref(),
@@ -426,6 +641,9 @@ impl UiState {
                     AirPodsCallbacks {
                         on_send,
                         on_debounced,
+                        on_custom_eq,
+                        on_headphone_accommodation,
+                        on_move_back,
                         on_rename,
                         on_remove,
                     },
@@ -622,11 +840,15 @@ impl UiState {
                                 && let Some(aacp) = dev.aacp()
                                 && let Ok(state) = aacp.state.try_lock()
                             {
-                                AirPodsState::from_control_commands(
+                                let mut s = AirPodsState::from_control_commands(
                                     name,
                                     state.battery_info.clone(),
                                     &state.control_command_status_list,
-                                )
+                                );
+                                s.owns_connection = state.owns;
+                                s.custom_eq = state.custom_eq;
+                                s.headphone_accommodation = state.headphone_accommodation;
+                                s
                             } else {
                                 debug!(
                                     "Lock contended while reading initial AirPods state for {}; fetching asynchronously",
@@ -666,11 +888,15 @@ impl UiState {
                         };
                         let state_opt = if let Some(aacp) = fetched {
                             let state = aacp.state.lock().await;
-                            Some(AirPodsState::from_control_commands(
+                            let mut s = AirPodsState::from_control_commands(
                                 fallback_name,
                                 state.battery_info.clone(),
                                 &state.control_command_status_list,
-                            ))
+                            );
+                            s.owns_connection = state.owns;
+                            s.custom_eq = state.custom_eq;
+                            s.headphone_accommodation = state.headphone_accommodation;
+                            Some(s)
                         } else {
                             None
                         };
@@ -722,6 +948,15 @@ impl UiState {
                     let mut st = rc_self.borrow_mut();
                     st.connected_devices.retain(|d| d != &mac);
                     let (ap_view, n_view, next) = st.teardown_device_views(&mac);
+                    if st.connected_devices.is_empty() {
+                        st.connected_devices.shrink_to_fit();
+                        st.device_states.shrink_to_fit();
+                        st.airpods_views.shrink_to_fit();
+                        st.nothing_views.shrink_to_fit();
+                        st.debounce_timers.shrink_to_fit();
+                        st.custom_eq_timers.shrink_to_fit();
+                        st.ha_timers.shrink_to_fit();
+                    }
                     let has_airpods = st
                         .connected_devices
                         .iter()
@@ -736,6 +971,7 @@ impl UiState {
                         st.tokio_handle.clone(),
                     )
                 };
+                app.withdraw_notification(&format!("takeover-{mac}"));
                 if let Some(view) = ap_view {
                     stack.remove(&view.widget);
                 }
@@ -771,6 +1007,26 @@ impl UiState {
                                 ap_state.battery = info;
                                 true
                             }
+                            AACPEvent::CustomEq(eq) => {
+                                ap_state.custom_eq = eq;
+                                true
+                            }
+                            AACPEvent::HeadphoneAccommodation(ha) => {
+                                ap_state.headphone_accommodation = ha;
+                                true
+                            }
+                            AACPEvent::OwnershipToFalseRequest {
+                                reason_reverse_tapped,
+                            } => {
+                                ap_state.owns_connection = false;
+                                ap_state.other_device_took_over = true;
+                                ap_state.disconnected_because_reversed = reason_reverse_tapped;
+                                true
+                            }
+                            AACPEvent::ShowNearbyUI => {
+                                debug!("AirPods requested ShowNearbyUI");
+                                false
+                            }
                             _ => false,
                         };
                         changed.then(|| ap_state.clone())
@@ -783,6 +1039,49 @@ impl UiState {
                 if let (Some(view), Some(next_state)) = (view_opt, next_state) {
                     view.apply_state(&next_state);
                 }
+            }
+            BluetoothUIMessage::ShowTakeoverNotification {
+                mac,
+                peer_name,
+                reversed,
+            } => {
+                let (view_opt, next_state) = {
+                    let mut st = rc_self.borrow_mut();
+                    let next_state = if let Some(DeviceState::AirPods(ap_state)) =
+                        st.device_states.get_mut(&mac)
+                    {
+                        ap_state.other_device_took_over = true;
+                        ap_state.disconnected_because_reversed = reversed;
+                        ap_state.takeover_peer_name = peer_name.clone();
+                        Some(ap_state.clone())
+                    } else {
+                        None
+                    };
+                    (st.airpods_views.get(&mac).cloned(), next_state)
+                };
+                if let (Some(view), Some(next_state)) = (view_opt, next_state) {
+                    view.apply_state(&next_state);
+                }
+                let peer_label = peer_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("another device");
+                let body = if reversed {
+                    format!("Audio switched back to {peer_label}.")
+                } else {
+                    format!("Audio moved to {peer_label}.")
+                };
+                let notification = gio::Notification::new("LibrePods");
+                notification.set_body(Some(&body));
+                notification.add_button_with_target_value(
+                    "Move back",
+                    "app.move-back",
+                    Some(&mac.to_variant()),
+                );
+                app.send_notification(Some(&format!("takeover-{mac}")), &notification);
+            }
+            BluetoothUIMessage::ClearTakeoverNotification(mac) => {
+                app.withdraw_notification(&format!("takeover-{mac}"));
             }
         }
     }
@@ -874,28 +1173,43 @@ impl UiState {
     }
 }
 
-pub fn start_ui(
-    ui_rx: UnboundedReceiver<BluetoothUIMessage>,
-    start_minimized: bool,
-    device_managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
-    app_settings: AppSettings,
-    stem_control: Arc<AtomicBool>,
-    tray_handle: Option<Handle<MyTray>>,
-    tokio_handle: tokio::runtime::Handle,
-) {
+pub struct UiBackend {
+    pub ui_rx: UnboundedReceiver<BluetoothUIMessage>,
+    pub device_managers: Arc<RwLock<HashMap<String, DeviceManagers>>>,
+    pub app_settings: AppSettings,
+    pub stem_control: Arc<AtomicBool>,
+    pub tray_handle: Option<Handle<MyTray>>,
+    pub tokio_handle: tokio::runtime::Handle,
+}
+
+pub fn start_ui<F>(start_minimized: bool, start_backend: F)
+where
+    F: FnOnce() -> UiBackend + 'static,
+{
     let app = adw::Application::builder()
         .application_id("me.rushabhp.librepods")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
-    let rx_slot = Rc::new(RefCell::new(Some(ui_rx)));
-    let app_settings = Rc::new(app_settings);
+    let start_backend_slot = Rc::new(RefCell::new(Some(start_backend)));
+    let is_primary = Rc::new(Cell::new(false));
+    let is_primary_startup = Rc::clone(&is_primary);
 
-    app.connect_activate(move |app| {
-        if let Some(win) = app.windows().into_iter().next() {
-            win.present();
+    // Only spawn the backend/tray and build the window on the primary instance so
+    // secondary launches just forward activation to the running background instance.
+    app.connect_startup(move |app| {
+        is_primary_startup.set(true);
+        let Some(start_fn) = start_backend_slot.borrow_mut().take() else {
             return;
-        }
+        };
+        let UiBackend {
+            ui_rx,
+            device_managers,
+            app_settings,
+            stem_control,
+            tray_handle,
+            tokio_handle,
+        } = start_fn();
+
         let hold_guard = app.hold();
         style::apply_styles();
 
@@ -1063,7 +1377,7 @@ pub fn start_ui(
             .build();
 
         let ui_state = Rc::new(RefCell::new(UiState {
-            settings: (*app_settings).clone(),
+            settings: app_settings.clone(),
             stem_control: Arc::clone(&stem_control),
             tray_handle: tray_handle.clone(),
             tokio_handle: tokio_handle.clone(),
@@ -1075,6 +1389,8 @@ pub fn start_ui(
             nothing_views: HashMap::new(),
             active_page: ActivePage::None,
             debounce_timers: HashMap::new(),
+            custom_eq_timers: HashMap::new(),
+            ha_timers: HashMap::new(),
             toast_overlay: toast_overlay.clone(),
             rail_devices_box,
             rail_settings_holder,
@@ -1212,25 +1528,85 @@ pub fn start_ui(
             .content_stack
             .set_visible_child_name("empty");
 
-        // Drain BluetoothUIMessage channel on GTK main loop without polling
-        if let Some(mut rx) = rx_slot.borrow_mut().take() {
-            let rc_bt = ui_state.clone();
-            let app_cb = app.clone();
-            let win_cb = window.clone();
-            glib::MainContext::default().spawn_local(async move {
-                while let Some(msg) = rx.recv().await {
-                    UiState::handle_bt_message(&rc_bt, &app_cb, &win_cb, msg);
-                }
-                log::warn!("UI message channel closed; backend loop may have exited");
-            });
-        }
+        // Register app.move-back action for desktop takeover notifications
+        let move_back_action =
+            gio::SimpleAction::new("move-back", Some(&String::static_variant_type()));
+        let weak_mb_action = Rc::downgrade(&ui_state);
+        move_back_action.connect_activate(move |_, param| {
+            let Some(mac) = param.and_then(|v| v.get::<String>()) else {
+                return;
+            };
+            let Some(rc_mb) = weak_mb_action.upgrade() else {
+                return;
+            };
+            let (managers, tokio_h, overlay) = {
+                let st = rc_mb.borrow();
+                (
+                    Arc::clone(&st.device_managers),
+                    st.tokio_handle.clone(),
+                    st.toast_overlay.clone(),
+                )
+            };
+            UiState::spawn_move_back(managers, tokio_h, overlay, mac);
+        });
+        app.add_action(&move_back_action);
 
-        if !start_minimized {
-            window.present();
+        // Drain BluetoothUIMessage channel on GTK main loop without polling
+        let mut rx = ui_rx;
+        let rc_bt = ui_state.clone();
+        let app_cb = app.clone();
+        let win_cb = window.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(msg) = rx.recv().await {
+                UiState::handle_bt_message(&rc_bt, &app_cb, &win_cb, msg);
+            }
+            log::warn!("UI message channel closed; backend loop may have exited");
+        });
+    });
+
+    let suppress_initial_present = Rc::new(Cell::new(start_minimized));
+    app.connect_activate(move |app| {
+        if suppress_initial_present.replace(false) {
+            return;
+        }
+        if let Some(win) = app.windows().into_iter().next() {
+            win.present();
         }
     });
 
+    if start_minimized && is_app_id_owned("me.rushabhp.librepods") {
+        info!("LibrePods is already running; skipping --start-minimized launch");
+        return;
+    }
+
     app.run_with_args::<&str>(&[]);
+    if !is_primary.get() {
+        info!("LibrePods is already running; activated existing window");
+    }
+}
+
+fn is_app_id_owned(app_id: &str) -> bool {
+    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    let Some(reply_type) = glib::VariantTy::new("(b)").ok() else {
+        return false;
+    };
+    let params = glib::Variant::tuple_from_iter([app_id.to_variant()]);
+    match conn.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        Some(&params),
+        Some(reply_type),
+        gio::DBusCallFlags::NONE,
+        -1,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(reply) => reply.child_value(0).get::<bool>().unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 async fn load_paired_devices() -> Vec<(Address, String)> {

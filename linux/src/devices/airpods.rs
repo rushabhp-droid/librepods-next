@@ -53,10 +53,14 @@ impl AirPodsDevice {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (mic_toggle_tx, mut mic_toggle_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let (move_back_tx, mut move_back_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
         // Register event channel BEFORE handshake so early battery/info/command
         // responses are never dropped.
         aacp_manager.set_event_channel(tx).await;
+        aacp_manager
+            .set_move_back_channel(move_back_tx.clone())
+            .await;
 
         info!("Sending handshake");
         if let Err(e) = aacp_manager.send_handshake().await {
@@ -156,15 +160,18 @@ impl AirPodsDevice {
             }
         };
 
+        aacp_manager.set_local_mac(local_mac.clone()).await;
         let media_controller = MediaController::new(mac_address.to_string(), local_mac.clone());
         let mc_clone = media_controller.clone();
         if let Some(handle) = &tray_handle {
             let cmd_tx = command_tx.clone();
             let mic_tx = mic_toggle_tx.clone();
+            let mb_tx = move_back_tx.clone();
             handle
                 .update(|tray: &mut MyTray| {
                     tray.command_tx = Some(cmd_tx);
                     tray.mic_toggle_tx = Some(mic_tx);
+                    tray.move_back_tx = Some(mb_tx);
                 })
                 .await;
         }
@@ -257,6 +264,69 @@ impl AirPodsDevice {
             }
         });
 
+        let aacp_move_back = aacp_manager.clone();
+        let mc_move_back = media_controller.clone();
+        let tray_move_back = tray_handle.clone();
+        let ui_move_back = ui_tx.clone();
+        let local_mac_move_back = local_mac.clone();
+        let mac_str_move_back = mac_address.to_string();
+        tasks.spawn(async move {
+            while move_back_rx.recv().await.is_some() {
+                info!(
+                    "Moving AirPods audio back to this PC ({})",
+                    local_mac_move_back
+                );
+                mc_move_back.clear_takeover_state().await;
+                aacp_move_back.set_owns(true).await;
+                if let Err(e) = aacp_move_back
+                    .send_control_command(ControlCommandIdentifiers::OwnsConnection, &[0x01])
+                    .await
+                {
+                    error!("Failed to send OwnsConnection=1: {}", e);
+                }
+                let peers = {
+                    let st = aacp_move_back.state.lock().await;
+                    st.connected_devices.clone()
+                };
+                for device in peers {
+                    if !device.mac.eq_ignore_ascii_case(&local_mac_move_back) {
+                        if let Err(e) = aacp_move_back
+                            .send_media_information(&local_mac_move_back, &device.mac, true)
+                            .await
+                        {
+                            error!(
+                                "Failed to send media info on move-back to {}: {}",
+                                device.mac, e
+                            );
+                        }
+                        if let Err(e) = aacp_move_back.send_hijack_reversed(&device.mac).await {
+                            error!("Failed to send hijack-reversed to {}: {}", device.mac, e);
+                        }
+                    }
+                }
+                mc_move_back.activate_a2dp_profile().await;
+                if let Some(handle) = &tray_move_back {
+                    handle
+                        .update(|tray: &mut MyTray| {
+                            tray.other_device_took_over = false;
+                        })
+                        .await;
+                }
+                let _ = ui_move_back.send(BluetoothUIMessage::ClearTakeoverNotification(
+                    mac_str_move_back.clone(),
+                ));
+                let _ = ui_move_back.send(BluetoothUIMessage::AACPUIEvent(
+                    mac_str_move_back.clone(),
+                    AACPEvent::ControlCommand(
+                        librepods_core::protocol_types::ControlCommandStatus {
+                            identifier: ControlCommandIdentifiers::OwnsConnection,
+                            value: vec![0x01],
+                        },
+                    ),
+                ));
+            }
+        });
+
         media_controller
             .start_playback_listener(aacp_manager.clone(), command_tx.clone())
             .await;
@@ -336,13 +406,36 @@ impl AirPodsDevice {
             )
             .await;
         let mc_clone_owns = media_controller.clone();
+        let tray_owns = tray_handle.clone();
+        let ui_owns = ui_tx.clone();
+        let mac_str_owns = mac_address.to_string();
         tasks.spawn(async move {
             while let Some(value) = owns_connection_rx.recv().await {
                 let owns = value.first().copied().unwrap_or(0) != 0;
                 if !owns {
                     info!("Lost ownership, pausing media and disconnecting audio");
+                    mc_clone_owns.set_other_device_took_over(true).await;
                     mc_clone_owns.pause_all_media().await;
                     mc_clone_owns.deactivate_a2dp_profile().await;
+                    if let Some(handle) = &tray_owns {
+                        handle
+                            .update(|tray: &mut MyTray| {
+                                tray.other_device_took_over = true;
+                            })
+                            .await;
+                    }
+                } else {
+                    mc_clone_owns.clear_takeover_state().await;
+                    if let Some(handle) = &tray_owns {
+                        handle
+                            .update(|tray: &mut MyTray| {
+                                tray.other_device_took_over = false;
+                            })
+                            .await;
+                    }
+                    let _ = ui_owns.send(BluetoothUIMessage::ClearTakeoverNotification(
+                        mac_str_owns.clone(),
+                    ));
                 }
             }
         });
@@ -448,14 +541,53 @@ impl AirPodsDevice {
                             }
                         }
                     }
-                    AACPEvent::OwnershipToFalseRequest => {
+                    AACPEvent::OwnershipToFalseRequest {
+                        reason_reverse_tapped,
+                    } => {
                         info!(
-                            "Received ownership to false request. Setting ownership to false and pausing media."
+                            "Received ownership to false request (reversed={}). Setting ownership to false and pausing media.",
+                            reason_reverse_tapped
                         );
+                        aacp_manager_clone_events.set_owns(false).await;
+                        mc_clone.set_other_device_took_over(true).await;
+                        mc_clone
+                            .set_disconnected_because_reversed(reason_reverse_tapped)
+                            .await;
+                        let peer_name = {
+                            let st = aacp_manager_clone_events.state.lock().await;
+                            st.connected_devices
+                                .iter()
+                                .find(|d| !d.mac.eq_ignore_ascii_case(&local_mac_events))
+                                .and_then(|d| d.r#type.clone().or_else(|| Some(d.mac.clone())))
+                        };
                         let _ = command_tx_clone
                             .send((ControlCommandIdentifiers::OwnsConnection, vec![0x00]));
                         mc_clone.pause_all_media().await;
                         mc_clone.deactivate_a2dp_profile().await;
+                        if let Some(handle) = &tray_handle {
+                            handle
+                                .update(|tray: &mut MyTray| {
+                                    tray.other_device_took_over = true;
+                                })
+                                .await;
+                        }
+                        let _ = ui_tx_clone.send(BluetoothUIMessage::AACPUIEvent(
+                            mac_address.to_string(),
+                            event_clone,
+                        ));
+                        let _ = ui_tx_clone.send(BluetoothUIMessage::ShowTakeoverNotification {
+                            mac: mac_address.to_string(),
+                            peer_name,
+                            reversed: reason_reverse_tapped,
+                        });
+                    }
+                    AACPEvent::ShowNearbyUI
+                    | AACPEvent::CustomEq(_)
+                    | AACPEvent::HeadphoneAccommodation(_) => {
+                        let _ = ui_tx_clone.send(BluetoothUIMessage::AACPUIEvent(
+                            mac_address.to_string(),
+                            event_clone,
+                        ));
                     }
                     AACPEvent::StemPress(press_type, bud_type) => {
                         info!("Received Stem Press: {:?} on {:?}", press_type, bud_type);
